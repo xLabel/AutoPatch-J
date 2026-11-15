@@ -12,21 +12,25 @@ AutoPatch-J 是面向企业 Java 仓库的 Python CLI 代码审阅与修复助�
 
 | 位置 | 职责 |
 |---|---|
-| `cli/` | 输入、命令、完整预览和人工决定，不编排 finding 批次或重试 |
-| `application/` | 显式配置下的项目服务装配、资源所有权及初始化、重置协调，不依赖终端展示 |
-| `agent/` | 一个项目 Agent、指引、SDK 适配、运行暂存与提交资格 |
-| `tools/` | 受控业务函数，SDK 生成 schema、校验参数、反馈纠错 |
-| `core/repair/` | 任务和提案类型、准备、审核应用、状态持久化、扫描证据和验证 |
-| `core/project/` | 安全路径、源码解码与范围读取、Java 符号索引 |
-| `core/conversations.py`、`core/memory/` | 官方会话与长期笔记的项目接入 |
-| `llm/` | 模型装配、请求设置、结束校验和客户端生命周期 |
-| `scanners/` | managed Semgrep、目标选择和扫描结果归一化 |
+| `cli/` | 原生异步输入、命令解析、补丁预览、人工决定和错误展示；持有当前操作及退出信号 |
+| `app/` | `bootstrap` 装配项目服务；`ProjectSession` 拥有模型连接；`lifecycle` 协调初始化、重置和新会话 |
+| `agent/` | `AgentRunner` 调用 SDK，管理单轮候选的提交资格；`context` 区分共享依赖与单轮状态，`conversations` 和 `memory` 接入原生存储 |
+| `agent/tools/` | 按源码、扫描、修复拆分工具适配；注册表显式绑定公开名称与实际方法，SDK 负责 schema、参数校验及纠错 |
+| `source/` | 仓库路径、文本解码、源码读取和符号索引；`java/` 封装 Tree-sitter 解析、语法块、声明和引用查询 |
+| `scanners/` | 扫描器契约、结果、finding 身份、扫描证据及 managed Semgrep；不依赖修复任务 |
+| `repair/` | `RepairTasks` 管理任务、授权和提案；`PatchApplier` 负责实际写入及验证；存储、编辑准备、语法检查与状态投影各自独立 |
+| `llm/` | 模型配置解析、连接工厂、请求设置及结束检查；`ModelConnection` 只拥有模型和 HTTP 客户端 |
+| `atomic_files.py`、`errors.py`、`lifecycle.py` | 原子写入、操作异常、已开始 I/O 的取消收尾；不依赖项目装配、终端或 SDK |
+
+依赖方向按职责确定：`cli` 可以调用 `app` 和所需服务，`app` 负责装配，`agent` 调用源码、扫描、修复及模型能力；领域服务不反向依赖 CLI、装配层或 Agent。`scanners` 可以读取源码，`repair` 可以使用扫描事实，两者都不依赖模型 SDK。源码访问不读取应用配置。共享位置类型归 `source/locations.py`，finding 身份和证据归 `scanners`，不借通用 `core` 目录混放。
+
+工具公开名称与 Python 实现分开维护，但注册关系必须显式可查。[项目工具名称](../src/autopatch_j/agent/tools/names.py)只列本项目实现的 15 个工具；四个 Memory 工具由 SDK 能力注册，无本地同名方法或反射排除清单。源码工具可直接调用 `source`，不要求所有调用都经 `app` 转发。
 
 SDK 负责 Agent 循环、协议、参数校验、流、reasoning、历史摘要和 Memory；项目自研部分聚焦证据与可审核补丁业务。不实现 Windows Workspace、通用 shell、创建/删除/重命名源码工具、通用构建执行平台或规则治理系统。
 
 ## 2. 项目边界、命令与交互
 
-CLI 启动目录就是目标项目根，不向上猜 Git 根。项目状态在 `.autopatch-j/`：`repair.json` 为任务与完整提案，`repair.lock` 为进程间互斥，`findings/` 保存扫描证据，`index.db` 为可重建索引，`conversations.sqlite3` 与 `memory.sqlite3` 分别保存原生消息和长期笔记，`history.txt` 保存终端输入历史。
+CLI 启动目录就是目标项目根，不向上猜 Git 根。项目状态在 `.autopatch-j/`：`repair.json` 为任务与完整提案，`repair.lock` 为协程及进程间互斥，`findings/` 保存扫描证据，`index.db` 为可重建索引，`conversations.sqlite3` 与 `memory.sqlite3` 分别保存原生消息和长期笔记，`history.txt` 保存终端输入历史。
 
 | 输入 | 行为 |
 |---|---|
@@ -72,29 +76,29 @@ CLI 启动目录就是目标项目根，不向上猜 Git 根。项目状态在 `
 | `read_source_context` | `path, line=1`；行窗口与适用祖先规范 |
 | `read_source_block` | `path, line`；Java 方法、构造器或类型；未命中明确报错，不自动切换行读取 |
 | `read_source_file` | `path`；有界全文，截断后继续按行读取 |
-| `get_proposal` | 当前完整 diff、理由及语法结果，供解释和修订取证 |
+| `get_proposal` | 当前任务、问题和提案 ID，以及完整 diff、理由及语法结果，供解释和修订取证 |
 | `get_repair_status` | 本轮任务事实、持久基线、待提交标识、写入进度、应用后验证及源码新鲜度；不复扫或写入 |
-| `propose_patch` | `edits, rationale, finding_handle?`；新建或修订同一问题的完整提案 |
+| `propose_patch` | `edits, rationale, finding_handle?`；新建或修订同一问题的完整提案，返回本次操作及前后候选身份；扫描候选首稿须显式传入句柄，理由中的文字不建立绑定 |
 | `assess_issue` | `outcome, reason, finding_handle?`；明确登记不修改、证据不足或执行失败 |
 | 官方 Memory 四工具 | SDK 原生 notebook 参数，见第 7 节 |
 
-`FunctionToolName` 定义对外名称；schema 来自注解、字段描述和 docstring，不维护另一份手工 schema。参数说明包含仓库相对路径（不带交互输入的 `@`）、行号、分页、筛选、扫描句柄及有序精确替换；默认值与可空性沿用实际签名。行号拒绝 bool、字符串及小数，未知参数拒绝。工具串行执行，模型没有源码写入、批准范围、apply、discard 或任务清空工具。业务输入可纠正错误经 SDK `ModelRetry` 同轮反馈，不由 CLI 重跑整个 Agent；纠错及请求额度统一见[第 6.2 节](#62-请求额度上下文与正常结束)。
+`FunctionToolName` 定义对外名称；schema 来自注解、字段描述和 docstring，不维护另一份手工 schema。参数说明包含仓库相对路径（不带交互输入的 `@`）、行号、分页、筛选、扫描句柄及有序精确替换；默认值与可空性沿用实际签名。行号拒绝 bool、字符串及小数，未知参数拒绝。工具串行执行，模型没有源码写入、批准范围、apply、discard 或任务清空工具。业务输入可纠正错误经 SDK `ModelRetry` 同轮反馈，不由 CLI 重跑整个 Agent；三个源码读取工具将请求目标不存在作为可纠正输入，权限、解码及适用规范读取等真实故障仍停止本轮；底层读取、扫描与索引的故障边界不变；纠错及请求额度统一见[第 6.2 节](#62-请求额度上下文与正常结束)。
 
 声明索引保存精确位置、源码中的签名、词法所属类型及原文件指纹，不进行 Java 类型求解。Tree-sitter 保留原生容错解析，不要求 Java 编译通过；源码有语法错误时仍返回原生识别的声明和引用，附 `source_has_errors` 与必要语法位置诊断，不宣称结构或语义完备。索引把该标记保存到 Java 文件记录及各声明，即使没有声明也保留，重启不丢失。行/全文和 AST 块读取供 Agent 独立选择，互不自动替代。相同行的重载和嵌套同名声明分别定位；返回行列从 1 开始，列按 Unicode 字符计数，不将解析用的 UTF-8 偏移当作原文件 byte offset。尚未构建索引时不创建或发布空表，搜索和统计明确提示 `/init`；成功构建后真正为空的索引可以正常返回零结果。缓存表结构不适用时提示 `/init` 显式重建自身缓存表，不迁移会话、Memory 或修复状态。完整遍历和提取后才事务替换缓存；解析器、读取或数据库故障立即报错并停止当前操作及依赖流程，不跳过文件、发布部分索引或在本次运行中回退旧快照；旧数据库保留仅为数据保护，不是故障后的替代证据。索引查询每页在调用内按真实文件复用指纹核对，不跨页缓存。CLI 补全先限定 file/dir，再取有限候选；阻塞查询交工作线程，SQLite 连接在该线程创建和关闭，输入解析、渲染、标记与报错留在活动输入事件循环。输入变化、取消或离开 prompt 后不发布过期结果或错误；已经开始的只读线程调用完成后按原生事件循环机制收尾，不强制中止线程。补全后台任务遇到真实故障时安全报告、保留当前输入及游标，暂停自动路径补全；Tab 明确重试，成功或 `/init` 成功后恢复，命令补全仍可用。不退出 CLI，不刷屏、不显示交互库默认的“按回车继续”。输入历史读写故障同样停止对应历史操作并报告，独立输入仍可使用。
 
-Java 引用查询复用官方 Java tags 和必要补充查询，覆盖方法调用、方法/构造器引用、实例化及显式继承/实现。名称为区分大小写的完整简单名，不作子串、限定名、通配或正则展开；例如 `Disk` 匹配 `new Disk()`、`Disk::new`，限定或泛型类型取末级简单名。每页最多 20 项，整页源码片段合计不超过项目已有的 30000 字符预算；`excerpt_truncated` 不表示缺少参数或接收者，应按来源读取完整上下文。`complete` 仅表示本次合格文件范围已完整查询且没有语法诊断；有续页或语法错误时不宣称不存在引用。不可读文件或解析器故障使整次查询失败，不返回跳过故障文件的部分证据。注释、字符串中的伪调用不算调用。跨页实时解析，不冻结快照或维护长期引用缓存，不承诺完整调用图。
+Java 引用查询复用官方 Java tags 和必要补充查询，覆盖方法调用、方法/构造器引用、实例化及显式继承/实现。调用和方法引用按方法名查询（静态调用同样如此）；类型名只匹配构造器与显式继承/实现，不覆盖所有类型出现位置。名称为区分大小写的完整简单名，不作子串、限定名、通配或正则展开；例如 `Disk` 匹配 `new Disk()`、`Disk::new`，限定或泛型类型取末级简单名。每页最多 20 项，整页源码片段合计不超过项目已有的 30000 字符预算；`excerpt_truncated` 不表示缺少参数或接收者，应按来源读取完整上下文。`complete` 仅表示本次合格文件范围已完整查询且没有语法诊断；有续页或语法错误时不宣称不存在引用。不可读文件或解析器故障使整次查询失败，不返回跳过故障文件的部分证据。注释、字符串中的伪调用不算调用。跨页实时解析，不冻结快照或维护长期引用缓存，不承诺完整调用图。
 
 扫描和引用查询共用 Java 路径展开：目录遍历过滤配置忽略目录，显式文件仍按源码读取边界准入；逐项复核真实仓库路径并排除项目状态目录。读取、定位或返回引用均不扩大写权限。
 
 ### 3.3 项目规范与长期知识
 
-系统指引仍为单个字符串，按职责与工作方式、证据与判断、任务和人工审核、规范与当前要求、长期记忆、执行事实与结果报告六组组织。具体参数格式由实际工具说明提供；原生 Memory 和摘要指引保持 SDK 默认，逐请求注入当前用户和业务绑定。
+系统指引按职责与工作方式、证据与判断、任务和人工审核、规范与当前要求、长期记忆、执行事实与结果报告六组组织。Memory 的读写标准集中在原生能力的 `guidance` 参数中，系统指引只保留入口；摘要指引沿用 SDK 默认。具体参数格式由实际工具说明提供，逐请求注入当前用户和业务绑定。
 
 根目录 AGENTS 作为正式规范来源注入，读取源码时带回目标祖先 AGENTS；长文截断必须继续读取。用户明确提供或规范明确引用的其他规则文件按需读取，不扫描所有 Markdown。
 
 当前要求、正式规范、长期笔记、源码和扫描证据分别标识。影响当前修复的未决实质冲突应说明并澄清，不自动创建冲突优先级引擎；用户已明确撤回或替换的要求不再重复澄清。可独立检查的要求用现有适合的语法或扫描验证，不为每条规则编写新检查器。
 
-临时要求由修复业务入口原子更新，仅 investigating/pending 可修订。新增项逐字摘取绑定 user_request 的连续片段，不改写；正式规范和长期笔记直接作为依据，不在此重复登记。撤回项须来自当前有效列表，拒绝增删交集及空要求，去重后保留顺序；失败保留原状态，无变化不产生新候选。提示词和待审界面展示有效要求，历史对话仍可保留旧要求及撤回过程。要求随任务完成、丢弃、中止或 new 清理，不自动升级为长期笔记。
+临时要求只记录用户对修复结果和范围的有效条件，不保存解释请求或仅约束当前回答的指令。由修复业务入口原子更新，仅 investigating/pending 可修订。新增项逐字摘取绑定 user_request 的连续片段，不改写；正式规范和长期笔记直接作为依据，不在此重复登记。撤回项须来自当前有效列表，拒绝增删交集及空要求，去重后保留顺序；失败保留原状态，无变化不产生新候选。提示词和待审界面展示有效要求，历史对话仍可保留旧要求及撤回过程。要求随任务完成、丢弃、中止或 new 清理，不自动升级为长期笔记。
 
 ## 4. 扫描与问题判断
 
@@ -123,6 +127,8 @@ Agent 逐项判断而非预生成批次补丁。`no_change` 是有效完成结�
 所有文件先在内存准备，全部成功才生成完整提案。提案包含任务 ID、问题 ID、独立版本 ID、理由、原始与候选 bytes、两者指纹、真实目标、完整 diff、原编码与权限、编辑足迹及校验结果；内存与持久化使用同一模型，不重建另一份状态。完整 bytes 只作本地审核与应用证据，不全量注入提示词。
 
 新建与修订使用同一个工具；修订继承原问题和 finding，不能切换绑定。导入、辅助方法、调用方可属于同一修复，不要求每次编辑与警告区域相交。Java 候选已确认语法错误时反馈纠错，不产生可应用提案；分析器不可用或运行失败则终止，不能生成可应用的 `unverified` 候选。
+
+`task_id` 和 `issue_id` 分别标识任务与问题，`proposal_id` 标识一次候选版本；每次成功修订都会生成新的 `proposal_id`。`propose_patch` 返回结构化结果：`operation` 为 `created` 或 `revised`，其余字段为 `task_id`、`issue_id`、`previous_proposal_id`、`proposal_id` 和暂存说明 `message`。首次生成时旧 ID 为 null；修订时提供被替换的候选 ID，不另建版本历史。工具成功仅表示候选已暂存，仍须本轮提交及人工审核，源码未写入。执行说明依据最新工具结果和业务绑定，不把“继续同一任务”解释为候选版本不变。
 
 准备或运行失败不替换已有提案。正常或受限结束的有效候选经业务入口提交；失败、异常结束和取消不提交本轮暂存结果。受限运行仍提示“未完整完成”。每次有效修订均重新预览并等待人工 apply。
 
@@ -170,7 +176,7 @@ Python 3.14+；固定 `pydantic-ai-slim[openai]==2.63.0`、`pydantic-ai-harness=
 
 Flash 上下文为 1,048,576 tokens，服务端最大输出 393,216；应用输出上限 128,000，安全余量 32,768，输入预算 887,808，见 [模型官方数据](https://api-docs.deepseek.com/zh-cn/api/list-models/)。DeepSeek 请求开启 thinking、reasoning_effort=max，公开 profile 选择 max_tokens；其他模型沿用 SDK baseline，不宣称已验证所有部署。摘要同模型、非流式，沿用客户端原生超时；锁定 OpenAI 客户端默认连接 5 秒、读写 600 秒，这不是整轮总时限。
 
-SDK 管理 Chat Completions、参数 schema、流、reasoning 回传；没有第二套 parser。每个应用运行时拥有单个 asyncio.Runner 和可选异步客户端，跨请求复用，退出或装配失败时关闭；无效配置不装配运行时。Agent 使用单一具名回调对象对接展示，不维护重复的回调字典契约；不启用默认外部 instrumentation 或 SDK banner。
+SDK 管理 Chat Completions、参数 schema、流、reasoning 回传；没有第二套 parser。项目会话拥有可跨请求复用的模型连接，退出或装配失败时关闭客户端；事件循环只由 CLI 入口创建，无效配置不装配项目服务。Agent 使用单一具名回调对象对接展示，不维护重复的回调字典契约；不启用默认外部 instrumentation 或 SDK banner。
 
 ### 6.2 请求额度、上下文与正常结束
 
@@ -182,7 +188,7 @@ SDK 管理 Chat Completions、参数 schema、流、reasoning 回传；没有第
 
 摘要是尽力压缩：无可摘要前缀或摘要不更小时由 SDK 保留原历史，后续模型请求仍由原生策略判断是否可压缩，不设置整轮跳过标志。不裁掉必需内容，不回退清工具结果或滑动窗口。摘要失败或供应商拒绝超限即停止当前运行，保留原任务和提案，不提交本轮暂存结果；完整工具结果也可能增加摘要成本或触及容量，不声称本地估算能证明服务端一定容纳。
 
-DetectLoops 使用 SDK 默认 nudge 行为。正常返回区分 completed、limited、cancelled，运行故障直接抛出异常交 CLI 报告并停止当前操作，保留输入。触限后不套自动续跑循环，原生消息及有效候选按第 7 节保存，用户可以继续；真实存储故障明确告知进展未确认保存并恢复输入；纯会话 CAS 冲突拒绝过期保存，保留已生成回答和实际提交事实，按业务拒绝反馈后仍可继续输入。失败或取消不替换原提案与已保存历史；此前已成功保存的长期笔记不随之后模型失败回滚。
+DetectLoops 使用 SDK 默认 nudge 行为。正常返回区分 completed、limited、cancelled，运行故障直接抛出异常交 CLI 报告并停止当前操作，保留输入。触限后不套自动续跑循环，原生消息及有效候选按第 7 节保存，用户可以继续；真实存储故障明确告知进展未确认保存并恢复输入；纯会话 CAS 冲突拒绝过期保存，保留已生成回答和实际提交事实，按业务拒绝反馈后仍可继续输入。模型失败或最终提交前取消不替换原提案与已保存历史；已进入最终存储的取消按第 7 节收尾。此前已成功保存的长期笔记不随之后模型失败回滚。
 
 状态投影来自本轮暂存工作副本：`base_version` 是开始运行时取得的持久基线，`pending_commit` 区分待提交变更。每次主模型请求和工具执行前短暂持锁核对基线；并发版本变化按业务冲突终止，不更换为另一任务、不提交本轮候选及会话，也不经工具纠错续跑。已经成功保存的原生 Memory 不随之回滚。
 
@@ -200,21 +206,25 @@ Python 报错文案集中在 [error_messages](../src/autopatch_j/error_messages.
 
 官方 SqliteConversationStore 保存完整 SDK 消息，包括 reasoning、工具调用、工具结果和实际摘要后的 head。每轮重新选择本项目最近未归档会话，不跨轮缓存会话 ID；问答、读取、扫描、修复及提案解释共用原生历史，不拼接另一套消息、不启用自动重放或 StepPersistence。
 
-原生 `capture_run_messages` 在运行协程内捕获消息。完整成功及触限均可保存原生历史，触限会话 outcome 为 ready，明确任务未完成；重启后输入“继续”使用该历史和新一轮额度，不重复执行历史中已完成的工具。失败、取消不保存本轮消息。任务、提案和写权限独立持久化，模型历史不是审核状态，也不表示源码已应用。
+原生 `capture_run_messages` 在运行协程内捕获消息。完整成功及触限均可保存原生历史，触限会话 outcome 为 ready，明确任务未完成；重启后输入“继续”使用该历史和新一轮额度，不重复执行历史中已完成的工具。模型失败，或在初始读取、模型运行及等待最终业务锁时取消，不提交候选或本轮历史；已经进入最终提交阶段的取消按下文收尾。任务、提案和写权限独立持久化，模型历史不是审核状态，也不表示源码已应用。
 
 会话读取失败不进入模型，也不以空历史继续。开始运行时，在修复业务锁内读取任务与会话快照；最终提交时同锁重读业务版本，即使只读且无业务变更也核对。有有效候选先提交，再从存储核对当前会话身份和归档状态、执行原生内容 CAS。应用层在同锁内协调 `/new` 的任务结束、归档与新建；锁定 SDK 的归档不会递增内容 revision，不能只依赖会话内容 CAS。旧运行晚到或旧 CLI 后续运行都不能复活归档会话。模型运行及人工等待在锁外，锁内仅做存储协调。
 
 业务版本冲突不保存该轮历史；会话保存失败不撤销已提交的业务事实，明确提示进展未持久化，仍可显示已生成的回答，不覆盖其他进程。
 
-短存储操作收到取消时，等待 SDK 后台操作结束后再释放业务锁，避免留下晚到写入。开始读取阶段取消不再进入模型；模型完成后已进入最终存储或 `/new` 切换时，先完成短存储阶段并报告实际事实，不撤销已经完成的业务提交。
+CLI、Agent、项目会话和笔记管理共用入口创建的一个事件循环，通过 `prompt_async` 和直接 `await` 协作，不设置同步执行桥或由模型连接另开循环。CLI 只取消当前操作，等待其收尾后继续输入；空闲时 Ctrl+C 正常退出，退出恢复原信号处理器，HTTP 客户端只关闭一次。
+
+每次业务事务新建 `AsyncFileLock`，共用 `repair.lock`，等待上限 5 秒，保留锁文件；同一实例和不同实例的协程都必须互斥，不依赖同步锁的线程重入。只有事务最外层获取锁，内部保存不再次加锁。模型请求、取证、人工等待和复扫不占业务锁。
+
+短存储操作收到取消时，等待 SDK 后台操作结束后再释放业务锁，避免留下晚到写入。开始读取阶段取消不再进入模型；取得最终业务锁并核对版本后，依次提交有效候选和会话历史，完成后报告实际事实。两处存储不构成统一事务，历史保存失败不撤销已提交候选。`/new` 的会话切换以及已开始的补丁写入也先收尾再返回；初始化取消则等待当前后台步骤结束，不启动后续索引工作。
 
 ### 7.2 长期笔记
 
-官方 Memory + SqliteMemoryStore 保存 notebook，namespace=project、agent_name=main。保留默认使用指南和原生四工具 read_memory、write_memory、delete_memory、search_memory，SDK 负责注入、文件操作和版本冲突。显式 `injection_errors="raise"`（覆盖 SDK 默认 `ignore`），注入失败在模型请求前终止，Memory 工具存储故障也停止后续请求；CLI 保留输入，后续用户主动请求仍须通过相同校验；没有自研吞错包装。自动注入沿用锁定版本约 2000 tokens 的完整区块预算和主笔记 200 行预算，未注入内容可按需读取或搜索；这不限制整个会话或笔记总量。主笔记保持简短，分主题保存详细知识，新快照取代同一 Memory 的旧快照。见 [官方 Memory 文档](https://pydantic.dev/docs/ai/harness/memory/)。
+官方 Memory + SqliteMemoryStore 保存 notebook，namespace=project、agent_name=main。通过公开的 `guidance` 参数配置项目读写标准，保留背景资料定位、易变信息重核、主笔记与主题分层、按需读取、更新而非重复，以及新快照取代旧快照等使用语义；原生四工具 read_memory、write_memory、delete_memory、search_memory 不变，SDK 负责注入、文件操作和版本冲突。写入工具说明通过公开 prepare_tools 钩子与本项目 guidance 对齐，参数 schema 和操作仍由 SDK 提供。显式 `injection_errors="raise"`（覆盖 SDK 默认 `ignore`），注入失败在模型请求前终止，Memory 工具存储故障也停止后续请求；CLI 保留输入，后续用户主动请求仍须通过相同校验；没有自研吞错包装。原生 Memory 写删通过工具生命周期钩子等待已开始的后台落盘，取消不回滚已保存笔记；CLI 的笔记删除、清空和导出也等待收尾后报告实际结果。自动注入沿用锁定版本约 2000 tokens 的完整区块预算和主笔记 200 行预算，未注入内容可按需读取或搜索；这不限制整个会话或笔记总量。主笔记保持简短，分主题保存详细知识，新快照取代同一 Memory 的旧快照。见 [官方 Memory 文档](https://pydantic.dev/docs/ai/harness/memory/)。
 
-可记录用户表达或确认的长期约定，以及少量已核实、后续有用的项目知识；两者分开表达。项目事实附可复核来源，使用易变信息前重新读取当前证据。优先修订已有笔记，推测不存成事实，临时进展留会话，原始源码不另存长期副本；源码事实、扫描结果或 AI 判断不自动成为项目规范。这些业务判断由指引落实，不宣称 SDK 自动理解。临时任务要求与正式规范各有来源和生命周期，未决实质冲突在当前对话澄清。
+可记录用户表达或确认的长期约定，以及少量已核实、后续有用的项目知识；两者分开表达。项目事实只保留可复用结论及路径、符号等可复核来源，使用易变信息前重新读取当前证据。优先修订已有笔记，推测不存成事实，临时进展、取证过程和源码正文留在会话，没有来源的日期和统计数字不写进笔记；源码事实、扫描结果或 AI 判断不自动成为项目规范。临时任务要求与正式规范各有来源和生命周期。未决实质冲突在当前对话澄清，相关约定类笔记在澄清前保持不变，冲突描述和本轮排查进展留在会话；用户确认后按确认结果更新长期约定，不保留互相矛盾的有效要求。这些语义判断由指引约束，不是程序对任意记忆内容的自动判定或硬性保证。
 
-主笔记保存精简长期约定及主题入口，引用说明适用情境，较长领域知识放主题。审阅时利用已注入内容，涉及对应模块或问题再读取或搜索主题；已注入内容足够时无需重复调用。由 Agent 维护，不要求用户另建文档。原生历史保留旧快照，新运行追加更新或清空后的快照声明当前事实，不据旧历史恢复已删除笔记。
+主笔记保存精简长期约定及主题入口，入口只说明主题内容和适用情境；文件清单、仓库结构和源码现状放主题，主笔记不另存仓库概况或在入口附带具体结论。主题用文件和符号标注来源，检索过程、工具名称、参数及返回元数据留在会话。修订时清理重复或失效的当前结论，有长期用途的历史事实明确标注；不要求每轮问答写笔记。审阅时利用已注入内容，涉及对应模块或问题再读取或搜索主题；已注入内容足够时无需重复调用。由 Agent 维护，不要求用户另建文档。原生历史保留旧快照，新运行追加更新或清空后的快照声明当前事实，不据旧历史恢复已删除笔记。
 
 ### 7.3 管理与数据边界
 
@@ -232,7 +242,7 @@ Python 报错文案集中在 [error_messages](../src/autopatch_j/error_messages.
 
 `uv run --locked python -m pytest -q` 是确定性完整回归，默认阻止真实 OpenAI client 和原生模型网络调用；只允许明确 FunctionModel/TestModel 或 MockTransport。扫描器与传输可以替代，补丁判断、文件 IO、状态转换、人工绑定及 SQLite 持久化保留真实组件。
 
-真实 LLM 用例标记 live_llm，需本次明确同意并以 `--run-live-llm` 启用；先行确定性失败或首个 live 失败阻止后续请求。输出只显示模型和安全 endpoint origin。授权要求见 [AGENTS](../AGENTS.md#实现与验证)。
+真实 LLM 用例标记 live_llm，以 `--run-live-llm` 显式启用；先行确定性失败或首个 live 失败阻止后续请求。输出只显示模型和安全 endpoint origin。授权要求见 [AGENTS](../AGENTS.md#实现与验证)。
 
 十一个真实 case 中，七个覆盖业务误报判断两个，以及规范冲突、要求撤回修订、源码知识重核、摘要触限重启、多文件与只读解释各一个；两个通过真实 CLI 有限终端输入驱动扫描、批准范围、预览、apply 和复扫，分别核对修复中生成笔记并在 new/重启后复用，以及按主题入口读取未注入的金额约定；两个覆盖重启后解释应用与复扫失败事实，以及分页调查普通调用、方法引用和同名干扰后保持调用方契约。检查实际模型请求、原生工具上下文、SQLite 和补丁结果，不以配置或笔记存在代替实际使用证据；不证明任意仓库均有效，也不承诺输出的每项等价性说明都自动获证实。
 
@@ -242,13 +252,14 @@ Python 报错文案集中在 [error_messages](../src/autopatch_j/error_messages.
 
 | 领域 | 代码 | 测试 |
 |---|---|---|
-| 任务、提案与状态 | [领域模型](../src/autopatch_j/core/repair/models.py)、[业务入口](../src/autopatch_j/core/repair/service.py)、[存储](../src/autopatch_j/core/repair/store.py) | [完整提案与失败恢复](../tests/test_repair.py) |
-| 执行反馈与证据新鲜度 | [事实投影](../src/autopatch_j/core/repair/status.py) | [实际模型请求、重启与压缩](../tests/test_repair_status.py) |
-| 字节准备与原子写入 | [文件操作](../src/autopatch_j/core/repair/files.py) | [字节、预检与 IO 故障](../tests/test_repair.py) |
-| 扫描证据与验证 | [证据](../src/autopatch_j/core/repair/evidence.py)、[复扫](../src/autopatch_j/core/repair/verification.py)、[语法](../src/autopatch_j/core/repair/checks.py) | [快照校验与状态恢复](../tests/test_scan_evidence.py)、[目标足迹及误报判断](../tests/test_patch_verification.py)、[SDK 完整闭环](../tests/test_repair_integration.py)、[语法](../tests/test_java_syntax.py) |
-| 统一 Agent 与 SDK | [Agent](../src/autopatch_j/agent/agent.py)、[运行能力](../src/autopatch_j/agent/capabilities.py)、[工具](../src/autopatch_j/tools/project.py) | [工具契约与分派](../tests/test_tool_contract.py)、[运行边界](../tests/test_agent_runtime.py)、[上下文与记忆](../tests/test_agent_context.py)、[会话续接](../tests/test_conversations.py)、[笔记管理](../tests/test_project_memory.py) |
-| 读取与规范来源 | [源码](../src/autopatch_j/core/project/source_reader.py) | [读取和祖先规范](../tests/test_source_reader.py) |
-| Java 声明与引用 | [声明](../src/autopatch_j/core/project/java_symbols.py)、[引用](../src/autopatch_j/core/project/java_references.py)、[索引](../src/autopatch_j/core/project/symbol_index.py) | [真实声明与分页](../tests/test_symbol_index.py)、[引用、归属及故障](../tests/test_java_references.py) |
-| 人工交互 | [输入](../src/autopatch_j/cli/input_router.py)、[主循环](../src/autopatch_j/cli/app.py) | [实际 CLI](../tests/test_cli_commands.py)、[异步补全与取消](../tests/test_completion_async.py) |
-| 配置、资源与维护 | [应用运行时](../src/autopatch_j/application/runtime.py)、[配置](../src/autopatch_j/config.py) | [本地能力与维护](../tests/test_application.py)、[扫描器探测与安装](../tests/test_scanner_runtime.py) |
+| 任务、提案与状态 | [领域模型](../src/autopatch_j/repair/models.py)、[任务管理](../src/autopatch_j/repair/tasks.py)、[补丁应用](../src/autopatch_j/repair/apply.py)、[存储](../src/autopatch_j/repair/store.py) | [任务与提案](../tests/test_repair_tasks.py)、[补丁应用与失败恢复](../tests/test_patch_apply.py) |
+| 执行反馈与证据新鲜度 | [事实投影](../src/autopatch_j/repair/status.py) | [实际模型请求、重启与压缩](../tests/test_repair_status.py) |
+| 字节准备与原子写入 | [编辑准备](../src/autopatch_j/repair/edits.py)、[原子写入](../src/autopatch_j/atomic_files.py) | [字节与预检](../tests/test_patch_apply.py)、[原子写入故障](../tests/test_atomic_files.py) |
+| 扫描证据与验证 | [证据](../src/autopatch_j/scanners/evidence.py)、[复扫](../src/autopatch_j/repair/verification.py)、[语法](../src/autopatch_j/repair/syntax.py) | [快照校验与状态恢复](../tests/test_scan_evidence.py)、[目标足迹及误报判断](../tests/test_patch_verification.py)、[SDK 完整闭环](../tests/test_repair_integration.py)、[语法](../tests/test_java_syntax.py) |
+| 统一 Agent 与 SDK | [Agent](../src/autopatch_j/agent/runner.py)、[运行能力](../src/autopatch_j/agent/capabilities.py)、[工具](../src/autopatch_j/agent/tools/registration.py) | [工具契约与分派](../tests/test_tool_contract.py)、[运行边界](../tests/test_agent_runner.py)、[上下文与记忆](../tests/test_agent_context.py)、[会话续接](../tests/test_conversations.py)、[笔记管理](../tests/test_project_memory.py) |
+| 读取与规范来源 | [源码](../src/autopatch_j/source/reader.py) | [读取和祖先规范](../tests/test_source_reader.py) |
+| Java 声明与引用 | [声明](../src/autopatch_j/source/java/symbols.py)、[引用](../src/autopatch_j/source/java/references.py)、[索引](../src/autopatch_j/source/index.py) | [真实声明与分页](../tests/test_symbol_index.py)、[引用、归属及故障](../tests/test_java_references.py) |
+| 人工交互 | [输入](../src/autopatch_j/cli/input_router.py)、[主循环](../src/autopatch_j/cli/terminal.py) | [实际 CLI](../tests/test_cli_commands.py)、[异步补全与取消](../tests/test_completion_async.py) |
+| 配置、资源与维护 | [项目装配](../src/autopatch_j/app/bootstrap.py)、[项目会话](../src/autopatch_j/app/session.py)、[配置](../src/autopatch_j/config.py) | [本地能力与维护](../tests/test_project_session.py)、[扫描器探测与安装](../tests/test_scanner_runtime.py) |
+| 架构与异步边界 | [业务锁](../src/autopatch_j/repair/store.py)、[取消收尾](../src/autopatch_j/lifecycle.py) | [依赖方向与模块循环](../tests/test_architecture.py)、[异步事务](../tests/test_async_transactions.py)、[终端生命周期](../tests/test_terminal_lifecycle.py) |
 | 真实集成 | [授权门禁](../tests/conftest.py) | [业务判断与续接](../tests/test_live_sdk.py)、[CLI 修复与记忆复用](../tests/test_live_workflow.py)、[执行反馈与引用取证](../tests/test_live_agent_evidence.py)，默认不运行 |

@@ -35,13 +35,13 @@ AutoPatch-J 是面向 Java 仓库的 Python CLI Agent，源码在 `src/autopatch
 
 ## 实现与验证
 
-- Python 代码遵循 [Google Python 规范及本项目执行约定](docs/PYTHON_STYLE.md)，适用条件、例外、工具命令和检查边界统一在该专题维护；function tool 对外名称遵循 `FunctionToolName`。既有模式仅在适合当前需求时沿用，内部实现可调整，已确认行为仍受授权边界约束。
+- Python 代码遵循 [Google Python 规范及本项目执行约定](docs/PYTHON_STYLE.md)，适用条件、例外、工具命令和检查边界统一在该专题维护；function tool 对外名称遵循 [FunctionToolName](src/autopatch_j/agent/tools/names.py)，SDK Memory 工具由其原生能力注册。既有模式仅在适合当前需求时沿用，内部实现可调整，已确认行为仍受授权边界约束。
 - 正确性、语义清晰和维护性优先，复用与新增机制须有实际依据；设计取舍、职责、类型、命名、校验和异常见[工程指南](docs/ENGINEERING.md)。行为变更增加或更新有意义的聚焦 pytest，按需求独立确定预期，不让代码与测试相互自证或倒推需求；具体要求见[测试、审查与自检](docs/ENGINEERING.md#5-测试审查与自检)。
 - 主助手负责调查、自检、必要修正和适用验证。代码写完、链接有效或测试通过，都不能单独证明符合用户目标；独立复核是补充。报告区分通过、失败、跳过及未验证，说明未完成验证影响的结论。
 
 依赖由 `pyproject.toml` 声明、`uv.lock` 锁定。开发环境执行 `uv sync --locked`；通常先跑相关聚焦测试，如 `uv run --locked python -m pytest tests/test_source_reader.py -q`，行为变更后运行 `uv run --locked python -m pytest -q` 确定性完整回归。纯文档变更按影响检查语义、链接、锚点、引用与 `git diff --check`，不机械新增测试；已获批准的验证范围仍须完成。
 
-真实 LLM 集成测试仅在用户明确要求或同意**本次运行**后使用 `uv run --locked python -m pytest -q --run-live-llm`，并在确定性测试通过后执行。配置存在、一般测试授权或“完整测试”均不表示同意；未运行时报告必须直接注明“真实 LLM 集成测试：未运行”。默认测试隔离机制与产品验证边界见 SPEC。
+修改 LLM 输入、提示词、上下文、Memory、工具或模型输出处理后，在确定性回归通过后主动使用 `uv run --locked python -m pytest -q --run-live-llm` 运行真实集成测试，无需逐次询问；同范围修正和正常复测沿用这一授权。首个真实用例失败后停止后续请求，调查并修正后再复测，不通过原样重复运行筛选通过结果。未运行时报告必须直接注明“真实 LLM 集成测试：未运行”并说明原因。默认测试隔离机制与产品验证边界见 SPEC；本条不替代独立复核或提交授权。
 
 ## CodeGraph 与代码定位
 
