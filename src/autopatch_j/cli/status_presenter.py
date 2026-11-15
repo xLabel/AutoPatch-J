@@ -9,11 +9,11 @@ from rich import text as rich_text
 
 from autopatch_j import config
 from autopatch_j import error_messages
-from autopatch_j.application import runtime as project_runtime
+from autopatch_j.app import session as project_session
 from autopatch_j.cli import render
-from autopatch_j.core.project import symbol_index
 from autopatch_j.scanners import catalog
 from autopatch_j.scanners import models
+from autopatch_j.source import index as symbol_index
 
 
 class StatusPresenter:
@@ -31,7 +31,7 @@ class StatusPresenter:
 
     def render_status(
         self,
-        runtime: project_runtime.ProjectRuntime | None,
+        runtime: project_session.ProjectSession | None,
         repo_root: pathlib.Path | None,
     ) -> None:
         """展示配置、工作台与本地依赖状态，不发起模型调用。"""
@@ -112,7 +112,7 @@ class StatusPresenter:
         )
 
     def _add_workspace_rows(
-        self, table: rich_table.Table, runtime: project_runtime.ProjectRuntime
+        self, table: rich_table.Table, runtime: project_session.ProjectSession
     ) -> None:
         """向状态表加入持久工作台与符号提取诊断。"""
         state = runtime.repair.store.load()

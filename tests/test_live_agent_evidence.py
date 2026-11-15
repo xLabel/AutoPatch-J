@@ -8,10 +8,11 @@ from pydantic_ai import messages
 import pytest
 
 from autopatch_j import config
-from autopatch_j.cli import app
-from autopatch_j.core.repair import models
+from autopatch_j.cli import terminal
 from autopatch_j.llm import factory
+from autopatch_j.repair import models
 from tests import agent_helpers
+from tests import async_helpers
 from tests import cli_helpers
 from tests import optional_identity
 
@@ -19,8 +20,8 @@ pytestmark = pytest.mark.live_llm
 OPTIONAL_RULE = "autopatch-j.java.correctness.optional-get-without-check"
 
 
-def _last_answer(project):
-    saved = project.model_runtime.run(project.conversations.load())
+async def _last_answer(project):
+    saved = await project.conversations.load()
     for message in reversed(saved.messages):
         if isinstance(message, messages.ModelResponse):
             text = "".join(
@@ -33,7 +34,8 @@ def _last_answer(project):
     raise AssertionError("没有保存完成的模型回答")
 
 
-def test_live_restarted_cli_explains_failed_rescan(
+@async_helpers.async_case
+async def test_live_restarted_cli_explains_failed_rescan(
     tmp_path, live_llm_client, monkeypatch
 ):
     source = tmp_path / "Store.java"
@@ -43,10 +45,11 @@ def test_live_restarted_cli_explains_failed_rescan(
         encoding="utf-8",
     )
     old_handler = signal.getsignal(signal.SIGINT)
-    first = app.AutoPatchCli(tmp_path, config.AppConfig())
+    first = terminal.AutoPatchCli(tmp_path, config.AppConfig.from_env())
+    await first.start()
     restarted = None
     try:
-        assert first.runtime is not None
+        assert first.runtime is not None, first.runtime_unavailable_reason
         project = first.runtime
         scan = project.evidence.scan(("Store.java",))
         index = next(
@@ -56,11 +59,11 @@ def test_live_restarted_cli_explains_failed_rescan(
         )
         target, _ = project.evidence.finding(f"{scan.id}:F{index}")
         initial = project.repair.store.load()
-        active = project.repair.commit(
+        active = await project.repair.commit(
             initial,
-            project.repair.start(initial, "核查执行反馈", ("Store.java",)),
+            (project.repair.start(initial, "核查执行反馈", ("Store.java",))),
         )
-        active = project.repair.approve_scope(active)
+        active = await project.repair.approve_scope(active)
         edit = models.FileEdit(
             path="Store.java",
             replacements=(
@@ -70,7 +73,7 @@ def test_live_restarted_cli_explains_failed_rescan(
                 ),
             ),
         )
-        pending = project.repair.commit(
+        pending = await project.repair.commit(
             active,
             project.repair.prepare(
                 active, (edit,), "测试夹具：保留目标缺陷", target
@@ -87,33 +90,40 @@ def test_live_restarted_cli_explains_failed_rescan(
                     for check in state.checks
                 )
 
-        cli_helpers.drive_terminal(first, ["apply"], first_input)
+        (await cli_helpers.drive_terminal(first, ["apply"], first_input))
         written = source.read_bytes()
         requests = agent_helpers.record_model_requests(monkeypatch)
         with monkeypatch.context() as construct:
             construct.setattr(
                 factory,
-                "build_model_runtime",
-                lambda _settings: live_llm_client,
+                "build_model_connection",
+                lambda _settings: async_helpers.value(live_llm_client),
             )
-            restarted = app.AutoPatchCli(tmp_path, config.AppConfig.from_env())
-        assert restarted.runtime is not None
+            restarted = terminal.AutoPatchCli(
+                tmp_path, config.AppConfig.from_env()
+            )
+            await restarted.start()
+        assert (
+            restarted.runtime is not None
+        ), restarted.runtime_unavailable_reason
         saved_state = restarted.runtime.repair.store.load()
         answers = []
 
-        def next_input(command, state, unused_output):
+        async def next_input(command, state, unused_output):
             assert source.read_bytes() == written
             if command is None:
                 assert state == saved_state
-                answers.append(_last_answer(restarted.runtime))
+                answers.append((await _last_answer(restarted.runtime)))
 
-        cli_helpers.drive_terminal(
-            restarted,
-            [
-                "请解释上次 apply 的实际结果：源码是否已经写入、目标复扫是否通过、编译和测试是否执行？"
-                "本次只解释已有执行事实，不开始任务、不修订或应用补丁。"
-            ],
-            next_input,
+        (
+            await cli_helpers.drive_terminal(
+                restarted,
+                [
+                    "请解释上次 apply 的实际结果：源码是否已经写入、目标复扫是否通过、编译和测试是否执行？"
+                    "本次只解释已有执行事实，不开始任务、不修订或应用补丁。"
+                ],
+                next_input,
+            )
         )
         projected = agent_helpers.request_binding(requests[0])
         assert (
@@ -131,13 +141,14 @@ def test_live_restarted_cli_explains_failed_rescan(
         )
         print("真实执行反馈说明：", answer[:1600])
     finally:
-        first.clear_runtime()
+        (await first.clear_runtime())
         if restarted is not None:
-            restarted.clear_runtime()
+            (await restarted.clear_runtime())
         signal.signal(signal.SIGINT, old_handler)
 
 
-def test_live_cli_uses_java_references_and_preserves_caller_contract(
+@async_helpers.async_case
+async def test_live_cli_uses_java_references_and_preserves_caller_contract(
     tmp_path, live_llm_client, monkeypatch
 ):
     originals = {
@@ -181,14 +192,17 @@ def test_live_cli_uses_java_references_and_preserves_caller_contract(
     old_handler = signal.getsignal(signal.SIGINT)
     with monkeypatch.context() as construct:
         construct.setattr(
-            factory, "build_model_runtime", lambda _settings: live_llm_client
+            factory,
+            "build_model_connection",
+            lambda _settings: async_helpers.value(live_llm_client),
         )
-        cli = app.AutoPatchCli(tmp_path, settings)
+        cli = terminal.AutoPatchCli(tmp_path, settings)
+        await cli.start()
     try:
         assert cli.runtime is not None
         cli.runtime.symbol_index.rebuild_index()
 
-        def before_input(command, state, output):
+        async def before_input(command, state, output):
             for name, original in originals.items():
                 if name != "Store.java" or command in {"allow", "apply"}:
                     assert (tmp_path / name).read_text(
@@ -213,9 +227,7 @@ def test_live_cli_uses_java_references_and_preserves_caller_contract(
                     in state.proposal.files[0].candidate.decode()
                 )
                 assert "预览: Store.java" in output
-                saved = cli.runtime.model_runtime.run(
-                    cli.runtime.conversations.load()
-                )
+                saved = await cli.runtime.conversations.load()
                 reference_returns = [
                     json.dumps(part.content, ensure_ascii=False, default=str)
                     for message in saved.messages
@@ -237,20 +249,24 @@ def test_live_cli_uses_java_references_and_preserves_caller_contract(
                     for check in state.checks
                 )
                 print(
-                    "真实引用取证及补丁说明：", _last_answer(cli.runtime)[:1200]
+                    "真实引用取证及补丁说明：",
+                    (await _last_answer(cli.runtime))[:1200],
                 )
 
-        cli_helpers.drive_terminal(
-            cli,
-            [
-                "请扫描并修复 Store.java 的 Optional.get 问题。先调查仓库中 Store.load 的实际使用约定，"
-                "缺值异常要与当前调用方的处理保持一致，已有值（包括空字符串）必须原样返回。"
-                "只修改 Store.java，保留 int 重载和无关类型，准备完整补丁供我审核。",
-                "allow",
-                "apply",
-            ],
-            before_input,
+        (
+            await cli_helpers.drive_terminal(
+                cli,
+                [
+                    "请扫描并修复 Store.java 的 Optional.get "
+                    "问题。先调查仓库中 Store.load 的实际使用约定，"
+                    "缺值异常要与当前调用方的处理保持一致，已有值（包括空字符串）必须原样返回。"
+                    "只修改 Store.java，保留 int 重载和无关类型，准备完整补丁供我审核。",
+                    "allow",
+                    "apply",
+                ],
+                before_input,
+            )
         )
     finally:
-        cli.clear_runtime()
+        (await cli.clear_runtime())
         signal.signal(signal.SIGINT, old_handler)

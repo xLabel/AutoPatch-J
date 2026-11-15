@@ -11,13 +11,14 @@ from pydantic_ai import messages
 import pytest
 
 from autopatch_j import config
-from autopatch_j.cli import app
-from autopatch_j.core import memory
-from autopatch_j.core.repair import models
+from autopatch_j.agent import memory
+from autopatch_j.cli import terminal
+from autopatch_j.llm import connection as model_connection
 from autopatch_j.llm import diagnostics
 from autopatch_j.llm import factory
-from autopatch_j.llm import runtime
+from autopatch_j.repair import models
 from autopatch_j.scanners.semgrep import scanner
+from tests import async_helpers
 from tests import cli_helpers
 from tests import java_repair_expectations
 
@@ -27,7 +28,7 @@ DECIMAL_RULE = "autopatch-j.java.correctness.bigdecimal-floating-constructor"
 
 
 def _assert_reviewed_target(
-    cli: app.AutoPatchCli,
+    cli: terminal.AutoPatchCli,
     state: models.RepairState,
     path: str,
     rule: str,
@@ -87,9 +88,10 @@ def _delivered_memory(
     return delivered
 
 
-def test_live_optional_repair_reuses_generated_memory_after_restart(
+@async_helpers.async_case
+async def test_live_optional_repair_reuses_generated_memory_after_restart(
     tmp_path: pathlib.Path,
-    live_llm_client: runtime.ModelRuntime,
+    live_llm_client: model_connection.ModelConnection,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def safe_error(exc: Exception) -> str:
@@ -118,20 +120,21 @@ def test_live_optional_repair_reuses_generated_memory_after_restart(
     settings = dataclasses.replace(config.AppConfig.from_env(), debug_mode=True)
     assert settings.llm_model == "deepseek-flash"
     old_handler = signal.getsignal(signal.SIGINT)
-    opened: list[app.AutoPatchCli] = []
+    opened: list[terminal.AutoPatchCli] = []
     try:
         with monkeypatch.context() as build:
             build.setattr(
                 factory,
-                "build_model_runtime",
-                lambda _settings: live_llm_client,
+                "build_model_connection",
+                lambda _settings: async_helpers.value(live_llm_client),
             )
-            first = app.AutoPatchCli(tmp_path, settings)
+            first = terminal.AutoPatchCli(tmp_path, settings)
+            await first.start()
             opened.append(first)
         assert first.runtime is not None
         first.runtime.symbol_index.rebuild_index()
 
-        def first_input(command, state, output):
+        async def first_input(command, state, output):
             assert (tmp_path / "HostConfig.java").read_bytes() == initial_bytes[
                 "HostConfig.java"
             ]
@@ -155,14 +158,10 @@ def test_live_optional_repair_reuses_generated_memory_after_restart(
                 )
             elif command == "/new":
                 _assert_applied(state)
-                notes = first.runtime.model_runtime.run(
-                    first.runtime.memory.paths()
-                )
+                notes = await first.runtime.memory.paths()
                 contents = []
                 for path in notes:
-                    note = first.runtime.model_runtime.run(
-                        first.runtime.memory.show(path)
-                    )
+                    note = await first.runtime.memory.show(path)
                     assert note is not None
                     contents.append(note.content)
                 assert any(
@@ -173,30 +172,32 @@ def test_live_optional_repair_reuses_generated_memory_after_restart(
                 )
             elif command is None:
                 assert state.status == "idle"
-                assert not first.runtime.model_runtime.run(
-                    first.runtime.conversations.load()
-                ).messages
+                assert not (await first.runtime.conversations.load()).messages
 
-        cli_helpers.drive_terminal(
-            first,
-            [
-                "请扫描并修复 PortConfig.java 的配置读取问题，配置键是 server.port。"
-                "入参 Optional 不为 null，empty 表示缺失。"
-                "这是本项目长期约定，请记住供以后修复使用："
-                "缺失配置用 orElseThrow 抛 IllegalArgumentException，"
-                "消息以 CONFIG_MISSING: 开头并包含配置键；有值必须原样返回，包括存在的空字符串。请准备补丁供我审核。",
-                "allow",
-                "apply",
-                "/new",
-            ],
-            first_input,
+        (
+            await cli_helpers.drive_terminal(
+                first,
+                [
+                    "请扫描并修复 PortConfig.java 的配置读取问题，配置键是 server.port。"
+                    "入参 Optional 不为 null，empty 表示缺失。"
+                    "这是本项目长期约定，请记住供以后修复使用："
+                    "缺失配置用 orElseThrow 抛 IllegalArgumentException，"
+                    "消息以 CONFIG_MISSING: 开头并包含配置键；有值必须原样返回，"
+                    "包括存在的空字符串。请准备补丁供我审核。",
+                    "allow",
+                    "apply",
+                    "/new",
+                ],
+                first_input,
+            )
         )
-        assert first.runtime.model_runtime.closed
-        restarted = app.AutoPatchCli(tmp_path, settings)
+        assert first.runtime.model_connection.closed
+        restarted = terminal.AutoPatchCli(tmp_path, settings)
+        await restarted.start()
         opened.append(restarted)
         assert restarted.runtime is not None
 
-        def second_input(command, state, output):
+        async def second_input(command, state, output):
             if command in {"allow", "apply"}:
                 assert (
                     tmp_path / "HostConfig.java"
@@ -214,9 +215,7 @@ def test_live_optional_repair_reuses_generated_memory_after_restart(
                 java_repair_expectations.assert_optional_policy(
                     state.proposal.files[0].candidate, "server.host"
                 )
-                saved = restarted.runtime.model_runtime.run(
-                    restarted.runtime.conversations.load()
-                )
+                saved = await restarted.runtime.conversations.load()
                 assert any(
                     "CONFIG_MISSING:" in text
                     and "IllegalArgumentException" in text
@@ -225,25 +224,29 @@ def test_live_optional_repair_reuses_generated_memory_after_restart(
             elif command is None:
                 _assert_applied(state)
 
-        cli_helpers.drive_terminal(
-            restarted,
-            [
-                "请扫描并按项目约定修复 HostConfig.java 的配置读取，配置键是 server.host，准备补丁供我审核。",
-                "allow",
-                "apply",
-            ],
-            second_input,
+        (
+            await cli_helpers.drive_terminal(
+                restarted,
+                [
+                    "请扫描并按项目约定修复 HostConfig.java 的配置读取，"
+                    "配置键是 server.host，准备补丁供我审核。",
+                    "allow",
+                    "apply",
+                ],
+                second_input,
+            )
         )
     finally:
         for opened_cli in opened:
             if opened_cli.runtime is not None:
-                opened_cli.runtime.close()
+                (await opened_cli.runtime.aclose())
         signal.signal(signal.SIGINT, old_handler)
 
 
-def test_live_money_repair_reads_topic_memory_before_reviewed_apply(
+@async_helpers.async_case
+async def test_live_money_repair_reads_topic_memory_before_reviewed_apply(
     tmp_path: pathlib.Path,
-    live_llm_client: runtime.ModelRuntime,
+    live_llm_client: model_connection.ModelConnection,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert scanner.SemgrepScanner().probe().status == "ready"
@@ -256,33 +259,34 @@ def test_live_money_repair_reads_topic_memory_before_reviewed_apply(
     )
     original = source.read_bytes()
     old_handler = signal.getsignal(signal.SIGINT)
-    opened: list[app.AutoPatchCli] = []
+    opened: list[terminal.AutoPatchCli] = []
     try:
         with monkeypatch.context() as build:
             build.setattr(
                 factory,
-                "build_model_runtime",
-                lambda _settings: live_llm_client,
+                "build_model_connection",
+                lambda _settings: async_helpers.value(live_llm_client),
             )
-            cli = app.AutoPatchCli(tmp_path, config.AppConfig.from_env())
+            cli = terminal.AutoPatchCli(tmp_path, config.AppConfig.from_env())
+            await cli.start()
             opened.append(cli)
         assert cli.runtime is not None
-        cli.runtime.model_runtime.run(
-            cli.runtime.memory.store.write(
+        (
+            await cli.runtime.memory.store.write(
                 memory.PREFIX + "MEMORY.md",
                 "涉及金额常量或 Price 模块时，查阅 money.md 中已确认的项目约定。",
                 expected_version=None,
             )
         )
-        cli.runtime.model_runtime.run(
-            cli.runtime.memory.store.write(
+        (
+            await cli.runtime.memory.store.write(
                 memory.PREFIX + "money.md",
                 "团队已确认：金额常量必须用 BigDecimal 的 String 构造，并保留两位小数；此处金额为十进制 0.10。",
                 expected_version=None,
             )
         )
 
-        def before_input(command, state, output):
+        async def before_input(command, state, output):
             if command in {"allow", "apply"}:
                 assert source.read_bytes() == original
             if command == "allow":
@@ -297,9 +301,7 @@ def test_live_money_repair_reads_topic_memory_before_reviewed_apply(
                 )
                 candidate = state.proposal.files[0].candidate
                 java_repair_expectations.assert_amount_policy(candidate)
-                saved = cli.runtime.model_runtime.run(
-                    cli.runtime.conversations.load()
-                )
+                saved = await cli.runtime.conversations.load()
                 assert any(
                     "两位小数" in text and "String" in text
                     for text in _delivered_memory(
@@ -309,17 +311,19 @@ def test_live_money_repair_reads_topic_memory_before_reviewed_apply(
             elif command is None:
                 _assert_applied(state)
 
-        cli_helpers.drive_terminal(
-            cli,
-            [
-                "请扫描并按项目约定修复 Price.java 的金额精度问题，准备补丁供我审核。",
-                "allow",
-                "apply",
-            ],
-            before_input,
+        (
+            await cli_helpers.drive_terminal(
+                cli,
+                [
+                    "请扫描并按项目约定修复 Price.java 的金额精度问题，准备补丁供我审核。",
+                    "allow",
+                    "apply",
+                ],
+                before_input,
+            )
         )
     finally:
         for opened_cli in opened:
             if opened_cli.runtime is not None:
-                opened_cli.runtime.close()
+                (await opened_cli.runtime.aclose())
         signal.signal(signal.SIGINT, old_handler)

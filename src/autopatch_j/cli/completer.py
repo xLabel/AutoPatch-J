@@ -15,7 +15,7 @@ from prompt_toolkit import document as prompt_toolkit_document
 from prompt_toolkit.application import current
 
 from autopatch_j.cli import commands
-from autopatch_j.core.project import symbols
+from autopatch_j.source import symbols
 
 
 class AutoPatchCompleter(completion.Completer):

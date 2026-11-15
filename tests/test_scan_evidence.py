@@ -7,14 +7,16 @@ from unittest import mock
 import pydantic
 import pytest
 
-from autopatch_j.core import errors
-from autopatch_j.core import finding
-from autopatch_j.core.repair import evidence
-from autopatch_j.core.repair import models
-from autopatch_j.core.repair import service
-from autopatch_j.core.repair import store
+from autopatch_j import errors
+from autopatch_j.repair import apply as patch_apply
+from autopatch_j.repair import models
+from autopatch_j.repair import store
+from autopatch_j.repair import tasks
+from autopatch_j.scanners import evidence
 from autopatch_j.scanners import models as scan_models
 from autopatch_j.scanners.semgrep import results
+from autopatch_j.source import locations
+from tests import async_helpers
 
 
 @pytest.fixture(name="recorded_scan")
@@ -42,25 +44,26 @@ def recorded_scan_fixture(tmp_path):
     assert normalized.status == "ok"
     scanner = mock.Mock()
     scanner.scan.return_value = normalized
-    registry = evidence.EvidenceService(tmp_path, scanner)
+    registry = evidence.ScanEvidenceService(tmp_path, scanner)
     record = registry.scan(("A.java",))
     return registry, record, scanner
 
 
-def test_scan_round_trip_and_finding_bound_state_progression(
+@async_helpers.async_case
+async def test_scan_round_trip_and_finding_bound_state_progression(
     tmp_path, recorded_scan
 ):
     registry, record, scanner = recorded_scan
     assert registry.load(record.id).model_dump() == record.model_dump()
     target, candidate = registry.finding(f"{record.id}:F1")
     assert target.identity == candidate.identity
-    repair = service.RepairService(tmp_path, scanner)
+    repair = tasks.RepairTasks(tmp_path)
     state = repair.store.load()
-    state = repair.commit(
-        state, repair.start(state, "修复数值，保留类型", ("A.java",))
+    state = await repair.commit(
+        state, (repair.start(state, "修复数值，保留类型", ("A.java",)))
     )
-    state = repair.approve_scope(state)
-    state = repair.commit(
+    state = await repair.approve_scope(state)
+    state = await repair.commit(
         state,
         repair.update_task_requirements(
             state,
@@ -88,9 +91,9 @@ def test_scan_round_trip_and_finding_bound_state_progression(
         == proposal
     )
     assert store.changed(proposal, constraints=("保留类型",)) == proposal
-    state = repair.commit(state, proposal)
+    state = await repair.commit(state, proposal)
     assert repair.store.load() == state
-    state = repair.commit(
+    state = await repair.commit(
         state,
         repair.update_task_requirements(
             state,
@@ -103,7 +106,9 @@ def test_scan_round_trip_and_finding_bound_state_progression(
     scanner.scan.return_value = scan_models.ScanResult(
         "semgrep", ["A.java"], ["A.java"], "ok", "clean"
     )
-    applied = repair.apply(state)
+    applied = await patch_apply.PatchApplier(
+        tmp_path, repair.store, scanner
+    ).apply(state)
     assert applied.status == "applied"
     assert applied.checks[-1].status == "passed"
     assert (tmp_path / "A.java").read_bytes() == b"class A { int n = 2; }"
@@ -117,7 +122,7 @@ def test_region_constructor_and_real_snapshot_reject_non_integer(
 ):
     registry, record, _ = recorded_scan
     with pytest.raises(pydantic.ValidationError):
-        finding.SourceRegion(
+        locations.SourceRegion(
             **{
                 "start_line": invalid,
                 "start_column": 1,
@@ -190,16 +195,19 @@ def test_python_scan_containers_are_not_coerced(recorded_scan, field):
 
 
 @pytest.mark.parametrize("invalid", [True, "1", 1.5])
-def test_repair_store_rejects_invalid_nested_region(
+@async_helpers.async_case
+async def test_repair_store_rejects_invalid_nested_region(
     tmp_path, recorded_scan, invalid
 ):
-    registry, record, scanner = recorded_scan
+    registry, record, unused_scanner = recorded_scan
     target, _ = registry.finding(f"{record.id}:F1")
-    repair = service.RepairService(tmp_path, scanner)
+    repair = tasks.RepairTasks(tmp_path)
     state = repair.store.load()
-    state = repair.commit(state, repair.start(state, "修复", ("A.java",)))
-    state = repair.approve_scope(state)
-    state = repair.commit(
+    state = await repair.commit(
+        state, (repair.start(state, "修复", ("A.java",)))
+    )
+    state = await repair.approve_scope(state)
+    state = await repair.commit(
         state,
         repair.prepare(
             state,

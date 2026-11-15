@@ -2,8 +2,8 @@
 
 import pathlib
 
-from autopatch_j.core import finding
 from autopatch_j.scanners.semgrep import results
+from autopatch_j.source import locations
 
 
 def test_build_semgrep_scan_result_prefers_source_lines_over_dirty_extra_lines(
@@ -64,12 +64,12 @@ def test_build_semgrep_scan_result_prefers_source_lines_over_dirty_extra_lines(
     )
 
 
-def _source_region(source: str, evidence: str) -> finding.SourceRegion:
+def _source_region(source: str, evidence: str) -> locations.SourceRegion:
     start = source.index(evidence)
     prefix = source[:start]
     line = prefix.count("\n") + 1
     column = len(prefix.rsplit("\n", 1)[-1]) + 1
-    return finding.SourceRegion(
+    return locations.SourceRegion(
         line,
         column,
         line,

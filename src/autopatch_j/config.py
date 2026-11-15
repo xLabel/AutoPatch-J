@@ -4,45 +4,13 @@ from __future__ import annotations
 
 import dataclasses
 import os
-import pathlib
-from typing import Final
 from urllib import parse
 
 from pydantic_ai import usage
 
 from autopatch_j import error_messages
 from autopatch_j.llm import context_window
-
-SEMGREP_RULE_RELATIVE_PATH: Final = "scanners/resources/semgrep/rules/java.yml"
-
-IGNORED_DIRS: Final = frozenset(
-    {
-        ".autopatch-j",
-        ".git",
-        ".hg",
-        ".svn",
-        "build",
-        "node_modules",
-        "out",
-        "target",
-        "venv",
-        ".venv",
-        "bin",
-        "obj",
-    }
-)
-
-
-def discover_repo_root(start_path: pathlib.Path) -> pathlib.Path:
-    """返回项目边界：用户启动 CLI 时所在的目录即为根目录。"""
-    return start_path.resolve()
-
-
-def get_project_state_dir(repo_root: pathlib.Path) -> pathlib.Path:
-    """获取项目的状态存储目录 (.autopatch-j)"""
-    state_dir = repo_root / ".autopatch-j"
-    state_dir.mkdir(exist_ok=True)
-    return state_dir
+from autopatch_j.source import paths
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -62,7 +30,7 @@ class AppConfig:
     semgrep_version: str = "1.160.0"
     semgrep_install_lock_timeout: int = 600
     scanner_timeout: int = 300
-    ignored_dirs: frozenset[str] = IGNORED_DIRS
+    ignored_dirs: frozenset[str] = paths.IGNORED_DIRS
 
     @classmethod
     def from_env(cls) -> "AppConfig":

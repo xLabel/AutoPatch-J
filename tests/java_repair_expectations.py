@@ -42,7 +42,7 @@ def _resolve(
     initializers: dict[bytes, tree_sitter.Node],
     used: set[bytes],
 ) -> tree_sitter.Node:
-    """识别括号和只赋初值的局部别名，不把无关正确节点视为返回值。"""
+    """识别括号、局部别名与类字符串常量，不把无关节点视为返回值。"""
     seen = set()
     while True:
         if node.type == "parenthesized_expression":
@@ -60,7 +60,7 @@ def _resolve(
 def _returned(
     candidate: bytes, method_name: bytes
 ) -> tuple[tree_sitter.Node, dict[bytes, tree_sitter.Node]]:
-    """限于夹具的顺序局部声明和单个返回，拒绝赋值、分支和隐藏的值转换。"""
+    """限于顺序局部声明和单个返回，不解析声明前的同名引用或遮蔽。"""
     parser = tree_sitter.Parser(
         tree_sitter.Language(tree_sitter_java.language())
     )
@@ -83,14 +83,79 @@ def _returned(
     assert all(
         node.type == "local_variable_declaration" for node in statements[:-1]
     )
-    initializers = {}
-    for statement in statements[:-1]:
-        for declaration in _children(statement):
-            if declaration.type == "variable_declarator":
-                name = _text(_field(declaration, "name"))
-                assert name not in initializers
-                initializers[name] = _field(declaration, "value")
-    return _children(statements[-1])[0], initializers
+    return _children(statements[-1])[0], _local_initializers(
+        methods[0], statements[:-1]
+    )
+
+
+def _local_initializers(
+    method: tree_sitter.Node, statements: list[tree_sitter.Node]
+) -> dict[bytes, tree_sitter.Node]:
+    """只解析前序别名，拒绝可能被最终名称表误绑定的声明前引用。"""
+    declarations = [
+        declaration
+        for statement in statements
+        for declaration in _children(statement)
+        if declaration.type == "variable_declarator"
+    ]
+    pending = {_text(_field(node, "name")) for node in declarations}
+    initializers = _string_constants(method)
+    for declaration in declarations:
+        name = _text(_field(declaration, "name"))
+        value = _field(declaration, "value")
+        assert not any(
+            node.type == "identifier" and _text(node) in pending
+            for node in _nodes(value)
+        ), "当前夹具判据不解析局部声明前的同名引用或遮蔽"
+        assert (
+            name not in initializers
+        ), "当前夹具判据不解析同名声明或类常量遮蔽"
+        initializers[name] = value
+        pending.remove(name)
+    return initializers
+
+
+def _string_constants(
+    method: tree_sitter.Node,
+) -> dict[bytes, tree_sitter.Node]:
+    """仅识别所属类未被参数遮蔽的 static final String 字面量，不做类型求解。"""
+    owner = method.parent
+    assert owner is not None
+    parameters = {
+        _text(_field(parameter, "name"))
+        for parameter in _children(_field(method, "parameters"))
+        if parameter.type in {"formal_parameter", "spread_parameter"}
+    }
+    constants = {}
+    for declaration in _children(owner):
+        if declaration.type != "field_declaration":
+            continue
+        modifiers = next(
+            (n for n in declaration.named_children if n.type == "modifiers"),
+            None,
+        )
+        if modifiers is None or not {"static", "final"}.issubset(
+            child.type for child in modifiers.children
+        ):
+            continue
+        if _text(_field(declaration, "type")) not in {
+            b"String",
+            b"java.lang.String",
+        }:
+            continue
+        for variable in _children(declaration):
+            if variable.type != "variable_declarator":
+                continue
+            name = _text(_field(variable, "name"))
+            value = variable.child_by_field_name("value")
+            if (
+                name not in parameters
+                and value is not None
+                and value.type == "string_literal"
+            ):
+                assert name not in constants
+                constants[name] = value
+    return constants
 
 
 def _string(
@@ -98,7 +163,7 @@ def _string(
     initializers: dict[bytes, tree_sitter.Node],
     used: set[bytes],
 ) -> str:
-    """只折叠夹具中的字符串常量、连接及局部别名。"""
+    """只折叠夹具中的字符串字面量、类常量、连接及局部别名。"""
     node = _resolve(node, initializers, used)
     if node.type == "string_literal":
         value = json.loads(_text(node).decode("utf-8"))

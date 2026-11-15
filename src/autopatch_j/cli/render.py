@@ -10,6 +10,9 @@ from rich import panel
 from rich import table as rich_table
 from rich import text
 
+from autopatch_j.repair import models as repair_models
+from autopatch_j.repair import status as repair_status
+
 SYSTEM_STYLE = "#4F8CFF"
 DECISION_STYLE = "#EAB308"
 SUCCESS_STYLE = "#22C55E"
@@ -29,6 +32,60 @@ class CliRenderer:
 
     def __init__(self) -> None:
         self.console = console.Console()
+
+    def print_repair(
+        self,
+        state: repair_models.RepairState,
+        *,
+        interrupted_files: tuple[repair_models.FileProgress, ...] = (),
+        applied_status: repair_status.RepairStatus | None = None,
+    ) -> None:
+        """完整展示当前提案与范围申请，中断时展示实际 bytes 核查，不自动恢复。"""
+        if state.goal:
+            self.print_plain(f"修复目标：{state.goal}")
+        if state.last_apply_error:
+            self.print_error(state.last_apply_error)
+        if state.constraints:
+            self.print_plain("当前有效要求：" + "；".join(state.constraints))
+        if state.requested_paths:
+            self.print_plain(
+                "待批准写范围：" + "、".join(state.requested_paths)
+            )
+            self.print_plain(
+                "输入 allow 批准上述文件；读取或解释不会扩大写权限。"
+            )
+        if state.proposal is not None and state.status == "pending":
+            self.print_plain(f"待审修复：{state.proposal.rationale}")
+            for item in state.proposal.files:
+                self.print_diff(item.diff, title=f"预览: {item.path}")
+                self.print_plain(f"{item.syntax.status}: {item.syntax.message}")
+            self.print_plain(
+                "apply 应用完整提案；discard/abort 结束任务；自然语言可继续解释或修订。"
+            )
+        if state.status in {"applying", "interrupted"}:
+            self.print_error(
+                "任务写入未完成，已停止自动执行。请核查以下事实后再 abort/new；不会自动回滚或重放。"
+            )
+            for item in interrupted_files:
+                self.print_plain(f"{item.path}: {item.status} — {item.message}")
+        if state.status == "applied":
+            self.print_plain("上一项完整提案已应用；以下为当时保存的验证结果。")
+            if not state.checks:
+                self.print_plain("验证结果尚未保存，不能据此判断问题已解决。")
+            for check in state.checks:
+                self.print_plain(
+                    f"{check.kind}: {check.status} — {check.message}"
+                )
+            if applied_status is not None and any(
+                item.status != "current"
+                for item in applied_status.source_evidence
+            ):
+                self.print_error(applied_status.verification_notice)
+        if state.assessment is not None:
+            assessment = state.assessment
+            self.print_plain(
+                f"问题判断：{assessment.outcome} — {assessment.reason}"
+            )
 
     def print_plain(self, message: str, end: str = "\n") -> None:
         """按文字显示内容，禁用 Rich 标记解释和高亮。"""

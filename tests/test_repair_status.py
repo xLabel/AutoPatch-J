@@ -5,24 +5,26 @@ import dataclasses
 import pytest
 
 from autopatch_j import config
+from autopatch_j import errors
 from autopatch_j.agent import result
-from autopatch_j.application import runtime as project_runtime
-from autopatch_j.core import errors
-from autopatch_j.core.repair import models
-from autopatch_j.core.repair import service
-from autopatch_j.core.repair import status
-from autopatch_j.core.repair import store
+from autopatch_j.app import bootstrap as project_bootstrap
+from autopatch_j.repair import models
+from autopatch_j.repair import status
+from autopatch_j.repair import store
+from autopatch_j.repair import tasks
 from tests import agent_helpers
+from tests import async_helpers
+from tests import repair_helpers
 from tests import sdk_fakes
-from tests import test_repair
 
 
 @pytest.mark.parametrize("check_status", ["failed", "unverified"])
-def test_applied_evidence_survives_restart_and_enters_model_request(
+@async_helpers.async_case
+async def test_applied_evidence_survives_restart_and_enters_model_request(
     tmp_path, sdk_scenario, check_status
 ):
-    repair, pending = test_repair.pending(tmp_path)
-    repair.apply(pending)
+    repair, pending, applier = await repair_helpers.pending(tmp_path)
+    (await applier.apply(pending))
     applied = repair.store.load()
     saved = store.changed(
         applied,
@@ -41,14 +43,13 @@ def test_applied_evidence_survives_restart_and_enters_model_request(
             sdk_fakes.Reply(text="说明执行事实"),
         ]
     )
-    project = project_runtime.build_project_runtime(
-        tmp_path, config.AppConfig(), scenario.runtime
+    project = await project_bootstrap.build_project_session(
+        tmp_path, config.AppConfig(), scenario.connection
     )
     try:
         assert (
-            project.agent.run("只解释上次验证结果").status
-            is result.RunStatus.COMPLETED
-        )
+            await project.agent.run("只解释上次验证结果")
+        ).status is result.RunStatus.COMPLETED
         projected = agent_helpers.request_binding(scenario.requests[0])
         assert projected["status"] == "applied"
         assert projected["checks"][0]["status"] == check_status
@@ -67,21 +68,22 @@ def test_applied_evidence_survives_restart_and_enters_model_request(
         assert (tmp_path / "A.java").read_text() == "class A { int n = 2; }"
         assert "candidate" not in projected and "original" not in projected
     finally:
-        project.close()
+        (await project.aclose())
 
 
-def test_working_proposal_is_marked_uncommitted_in_next_request(
+@async_helpers.async_case
+async def test_working_proposal_is_marked_uncommitted_in_next_request(
     tmp_path, sdk_scenario
 ):
     (tmp_path / "A.java").write_text("class A { int n = 1; }")
     scenario = sdk_scenario(
         [agent_helpers.proposed_reply(), sdk_fakes.Reply(text="请审核")]
     )
-    project = project_runtime.build_project_runtime(
-        tmp_path, config.AppConfig(), scenario.runtime
+    project = await project_bootstrap.build_project_session(
+        tmp_path, config.AppConfig(), scenario.connection
     )
     try:
-        baseline = agent_helpers.authorize_task(project)
+        baseline = await agent_helpers.authorize_task(project)
         observed = []
 
         def observe():
@@ -89,8 +91,8 @@ def test_working_proposal_is_marked_uncommitted_in_next_request(
 
         scenario.before_reply = observe
         assert (
-            project.agent.run("修复数值").status is result.RunStatus.COMPLETED
-        )
+            await project.agent.run("修复数值")
+        ).status is result.RunStatus.COMPLETED
         projected = agent_helpers.request_binding(scenario.requests[1])
         assert projected["status"] == "pending" and projected["pending_commit"]
         assert projected["base_version"] == baseline.version
@@ -99,38 +101,38 @@ def test_working_proposal_is_marked_uncommitted_in_next_request(
         assert persisted.proposal is not None
         assert persisted.proposal.id == projected["proposal_id"]
     finally:
-        project.close()
+        (await project.aclose())
 
 
-def test_concurrent_change_stops_before_tool_and_followup_request(
+@async_helpers.async_case
+async def test_concurrent_change_stops_before_tool_and_followup_request(
     tmp_path, sdk_scenario
 ):
     (tmp_path / "A.java").write_text("class A { int n = 1; }")
     scenario = sdk_scenario([agent_helpers.proposed_reply()])
-    project = project_runtime.build_project_runtime(
-        tmp_path, config.AppConfig(), scenario.runtime
+    project = await project_bootstrap.build_project_session(
+        tmp_path, config.AppConfig(), scenario.connection
     )
     try:
-        baseline = agent_helpers.authorize_task(project)
-        scenario.before_reply = lambda: project.repair.end(baseline)
+        baseline = await agent_helpers.authorize_task(project)
+        scenario.before_reply = lambda: (project.repair.end(baseline))
         with pytest.raises(models.StateConflict):
-            project.agent.run("修复")
+            (await project.agent.run("修复"))
         assert len(scenario.requests) == 1
         assert project.repair.store.load().status == "idle"
-        assert not project.model_runtime.run(
-            project.conversations.load()
-        ).messages
+        assert not (await project.conversations.load()).messages
         assert (tmp_path / "A.java").read_text() == "class A { int n = 1; }"
     finally:
-        project.close()
+        (await project.aclose())
 
 
 @pytest.mark.parametrize("external", ["changed", "deleted"])
-def test_old_validation_is_preserved_but_current_source_is_not_trusted(
+@async_helpers.async_case
+async def test_old_validation_is_preserved_but_current_source_is_not_trusted(
     tmp_path, external
 ):
-    repair, pending = test_repair.pending(tmp_path)
-    repair.apply(pending)
+    repair, pending, applier = await repair_helpers.pending(tmp_path)
+    (await applier.apply(pending))
     applied = repair.store.load()
     if external == "changed":
         (tmp_path / "A.java").write_text("class A { int external; }")
@@ -150,24 +152,28 @@ def test_old_validation_is_preserved_but_current_source_is_not_trusted(
     assert repair.store.load() == applied
 
 
-def test_rejection_reason_persists_and_is_cleared_by_revision(tmp_path):
-    repair, pending = test_repair.pending(tmp_path)
+@async_helpers.async_case
+async def test_rejection_reason_persists_and_is_cleared_by_revision(tmp_path):
+    repair, pending, applier = await repair_helpers.pending(tmp_path)
     original = (tmp_path / "A.java").read_bytes()
     (tmp_path / "A.java").write_text("class A { int external; }")
-    rejected = repair.apply(pending)
-    saved = service.RepairService(tmp_path).store.load()
+    rejected = await applier.apply(pending)
+    saved = tasks.RepairTasks(tmp_path).store.load()
     assert saved.last_apply_error == rejected.message
     (tmp_path / "A.java").write_bytes(original)
     revised = repair.prepare(
-        saved, (test_repair.edit("A.java", ("n = 1", "n = 3")),), "新修订"
+        saved, (repair_helpers.edit("A.java", ("n = 1", "n = 3")),), "新修订"
     )
     assert revised.last_apply_error is None
-    repair.apply(saved)
+    (await applier.apply(saved))
     assert repair.store.load().last_apply_error is None
 
 
-def test_rejection_save_failure_is_not_claimed_persisted(tmp_path, monkeypatch):
-    repair, pending = test_repair.pending(tmp_path)
+@async_helpers.async_case
+async def test_rejection_save_failure_is_not_claimed_persisted(
+    tmp_path, monkeypatch
+):
+    repair, pending, applier = await repair_helpers.pending(tmp_path)
     (tmp_path / "A.java").write_text("class A { int external; }")
 
     def unavailable(unused_state):
@@ -175,14 +181,15 @@ def test_rejection_save_failure_is_not_claimed_persisted(tmp_path, monkeypatch):
 
     monkeypatch.setattr(repair.store, "save", unavailable)
     with pytest.raises(errors.OperationError, match="拒绝原因未保存"):
-        repair.apply(pending)
-    assert service.RepairService(tmp_path).store.load() == pending
+        (await applier.apply(pending))
+    assert tasks.RepairTasks(tmp_path).store.load() == pending
 
 
-def test_ending_task_does_not_invent_execution_history(tmp_path):
-    repair, pending = test_repair.pending(tmp_path)
-    repair.apply(pending)
-    repair.end(repair.store.load())
+@async_helpers.async_case
+async def test_ending_task_does_not_invent_execution_history(tmp_path):
+    repair, pending, applier = await repair_helpers.pending(tmp_path)
+    (await applier.apply(pending))
+    (await repair.end(repair.store.load()))
     idle = repair.store.load()
     projected = status.describe(tmp_path, idle, idle)
     assert not projected.checks and not projected.progress
@@ -190,11 +197,12 @@ def test_ending_task_does_not_invent_execution_history(tmp_path):
     assert "尚无已保存" in projected.verification_notice
 
 
-def test_current_execution_evidence_is_reinjected_after_native_compaction(
+@async_helpers.async_case
+async def test_current_execution_evidence_is_reinjected_after_native_compaction(
     tmp_path, sdk_scenario
 ):
-    repair, pending = test_repair.pending(tmp_path)
-    repair.apply(pending)
+    repair, pending, applier = await repair_helpers.pending(tmp_path)
+    (await applier.apply(pending))
     applied = repair.store.load()
     repair.store.save(
         store.changed(
@@ -212,27 +220,26 @@ def test_current_execution_evidence_is_reinjected_after_native_compaction(
     scenario.summary_reply = sdk_fakes.Reply(
         text="较早调查摘要，不包含执行结果。"
     )
-    project = project_runtime.build_project_runtime(
-        tmp_path, config.AppConfig(), scenario.runtime
+    project = await project_bootstrap.build_project_session(
+        tmp_path, config.AppConfig(), scenario.connection
     )
     try:
-        assert project.model_runtime.profile is not None
-        project.model_runtime.profile = dataclasses.replace(
-            project.model_runtime.profile,
+        assert project.model_connection.profile is not None
+        project.model_connection.profile = dataclasses.replace(
+            project.model_connection.profile,
             context_window=14000,
             max_output_tokens=1000,
             provider_safety_tokens=1000,
         )
-        saved = project.model_runtime.run(project.conversations.load())
-        project.model_runtime.run(
-            project.conversations.save(
+        saved = await project.conversations.load()
+        (
+            await project.conversations.save(
                 saved.summary, agent_helpers.large_history()
             )
         )
         assert (
-            project.agent.run("解释当前验证").status
-            is result.RunStatus.COMPLETED
-        )
+            await project.agent.run("解释当前验证")
+        ).status is result.RunStatus.COMPLETED
         assert any(not request.get("stream") for request in scenario.requests)
         main = [
             request for request in scenario.requests if request.get("stream")
@@ -243,4 +250,4 @@ def test_current_execution_evidence_is_reinjected_after_native_compaction(
             "message": "CURRENT_RESCAN_FAILURE",
         }
     finally:
-        project.close()
+        (await project.aclose())

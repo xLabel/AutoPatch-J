@@ -1,11 +1,10 @@
 """确定性人工动作与统一 Agent 的终端适配，不做 LLM 意图或审核路由分类。"""
 
-from autopatch_j import error_messages
 from autopatch_j.agent import callbacks
 from autopatch_j.agent import result
-from autopatch_j.application import runtime as project_runtime
+from autopatch_j.app import session as project_session
 from autopatch_j.cli import render
-from autopatch_j.core.repair import models
+from autopatch_j.repair import models
 
 
 class UserInputRouter:
@@ -13,17 +12,19 @@ class UserInputRouter:
 
     def __init__(
         self,
-        runtime: project_runtime.ProjectRuntime,
+        runtime: project_session.ProjectSession,
         renderer: render.CliRenderer,
     ) -> None:
         self.runtime = runtime
         self.renderer = renderer
 
-    def handle_input(self, text: str, displayed: models.RepairState) -> None:
+    async def handle_input(
+        self, text: str, displayed: models.RepairState
+    ) -> None:
         """人工动作绑定本轮已展示版本；自然语言不清空任务或扩大权限。"""
         action = text.strip().lower()
         if action == "apply":
-            outcome = self.runtime.repair.apply(displayed)
+            outcome = await self.runtime.patch_applier.apply(displayed)
             self.renderer.print_plain(outcome.message)
             for progress in outcome.progress:
                 self.renderer.print_plain(
@@ -35,20 +36,17 @@ class UserInputRouter:
                 )
             return
         if action == "allow":
-            state = self.runtime.repair.approve_scope(displayed)
+            state = await self.runtime.repair.approve_scope(displayed)
             self.renderer.print_plain(
                 "已批准写范围："
                 + "、".join(state.write_paths)
                 + "；继续准备当前修复提案，尚未修改源码。"
             )
         if action in {"discard", "abort"}:
-            if action == "discard" and displayed.status != "pending":
-                raise models.RepairError(
-                    error_messages.INTERRUPTED_DISCARD
-                    if displayed.status in {"applying", "interrupted"}
-                    else error_messages.NO_REVIEW_PROPOSAL
-                )
-            self.runtime.repair.end(displayed)
+            if action == "discard":
+                await self.runtime.repair.discard(displayed)
+            else:
+                await self.runtime.repair.end(displayed)
             self.renderer.print_plain(
                 "已结束当前任务；已经写入的源码不会回滚。"
             )
@@ -66,7 +64,7 @@ class UserInputRouter:
             del summary
             self.renderer.print_plain(message)
 
-        outcome = self.runtime.agent.run(
+        outcome = await self.runtime.agent.run(
             text,
             output=callbacks.AgentCallbacks(
                 on_token=token,

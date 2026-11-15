@@ -8,11 +8,11 @@ import hashlib
 import json
 import pathlib
 
-from autopatch_j.core import finding as core_finding
-from autopatch_j.core.project import repo_path
-from autopatch_j.core.project import source_reader
-from autopatch_j.core.project import source_text
 from autopatch_j.scanners import models
+from autopatch_j.source import locations
+from autopatch_j.source import paths as repository_paths
+from autopatch_j.source import reader as source_reader
+from autopatch_j.source import text as source_text
 
 _FINGERPRINT_VERSION = b"autopatch-j-finding-v1"
 _MAX_ERROR_SUMMARY_ITEMS = 3
@@ -22,7 +22,7 @@ _MAX_ERROR_SUMMARY_ITEMS = 3
 class _PreparedFinding:
     check_id: str
     path: str
-    region: core_finding.SourceRegion
+    region: locations.SourceRegion
     severity: str
     message: str
     rule: str
@@ -116,7 +116,7 @@ def _prepare_finding(
     if not source_path.is_file():
         raise ValueError(f"finding path 不是仓库内文件：{finding_path}")
 
-    region = core_finding.SourceRegion(
+    region = locations.SourceRegion(
         start_line=_required_nested_int(item, "start", "line"),
         start_column=_required_nested_int(item, "start", "col"),
         end_line=_required_nested_int(item, "end", "line"),
@@ -203,7 +203,7 @@ def _build_base_hash(
 
 
 def _validate_region(
-    region: core_finding.SourceRegion, source_bytes: bytes
+    region: locations.SourceRegion, source_bytes: bytes
 ) -> None:
     """校验扫描坐标与实际源码 bytes 一致，证据缺失即拒绝。"""
     if region.end_offset <= region.start_offset:
@@ -312,14 +312,18 @@ def normalize_result_path(
     candidate = pathlib.Path(path_text)
     try:
         if candidate.is_absolute():
-            normalized = repo_path.to_repo_relative_path(repo_root, candidate)
+            normalized = repository_paths.to_repo_relative_path(
+                repo_root, candidate
+            )
             resolved = candidate.resolve()
         else:
-            resolved = repo_path.resolve_repo_path(repo_root, path_text)
-            normalized = repo_path.to_repo_relative_path(repo_root, resolved)
-    except repo_path.UnsafeRepoPathError as exc:
+            resolved = repository_paths.resolve_repo_path(repo_root, path_text)
+            normalized = repository_paths.to_repo_relative_path(
+                repo_root, resolved
+            )
+    except repository_paths.UnsafeRepoPathError as exc:
         raise ValueError(f"finding path 超出仓库范围：{raw_path}") from exc
-    if repo_path.is_project_state_path(normalized):
+    if repository_paths.is_project_state_path(normalized):
         raise ValueError(f"finding path 不属于源码范围：{raw_path}")
     return normalized, resolved
 

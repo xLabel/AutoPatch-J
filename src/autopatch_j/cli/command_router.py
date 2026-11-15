@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import shlex
 
 from autopatch_j import error_messages
@@ -24,7 +25,7 @@ class CommandRouter:
         self.handlers = handlers
         self.renderer = renderer
 
-    def handle_command(self, raw_cmd: str) -> None:
+    async def handle_command(self, raw_cmd: str) -> None:
         """按注册信息解析和分派命令；无效参数只报告错误。"""
         try:
             parts = shlex.split(raw_cmd)
@@ -46,4 +47,6 @@ class CommandRouter:
             self.renderer.print_error(error_messages.unexpected_arguments(cmd))
             return
 
-        getattr(self.handlers, command.handler_name)(args)
+        outcome = getattr(self.handlers, command.handler_name)(args)
+        if inspect.isawaitable(outcome):
+            await outcome

@@ -10,38 +10,40 @@ from rich import table
 
 from autopatch_j import config
 from autopatch_j import error_messages
-from autopatch_j.application import runtime as project_runtime
+from autopatch_j import lifecycle as io_lifecycle
+from autopatch_j.agent import memory
+from autopatch_j.app import lifecycle as project_lifecycle
+from autopatch_j.app import session as project_session
 from autopatch_j.cli import commands
 from autopatch_j.cli import render
 from autopatch_j.cli import status_presenter
-from autopatch_j.core import memory as core_memory
-from autopatch_j.core.repair import models
+from autopatch_j.repair import models
 from autopatch_j.scanners import catalog
 
 
 class CliHostActions(Protocol):
     """命令处理器需要调用的 CLI 主机能力。
 
-    这里保留生命周期动作和当前 runtime 引用，避免命令层依赖完整 app 实现。
+    这里保留生命周期动作和当前 runtime 引用，避免命令层依赖完整终端实现。
     """
 
     cwd: pathlib.Path
     repo_root: pathlib.Path | None
     renderer: render.CliRenderer
-    runtime: project_runtime.ProjectRuntime | None
+    runtime: project_session.ProjectSession | None
     settings: config.AppConfig
     scanners: catalog.ScannerCatalog
     runtime_unavailable_reason: str
 
-    def initialize_runtime(self, repo_root: pathlib.Path) -> None:
+    async def initialize_runtime(self, repo_root: pathlib.Path) -> None:
         """为目标项目装配运行时并交还旧资源。"""
         ...
 
-    def reset_project_state(self, expected: models.RepairState) -> None:
+    async def reset_project_state(self, expected: models.RepairState) -> None:
         """清理工作台并关闭运行时，保留独立用户数据。"""
         ...
 
-    def request_exit(self, message: str | None = None) -> None:
+    async def request_exit(self, message: str | None = None) -> None:
         """完成资源关闭后退出 CLI。"""
         ...
 
@@ -91,13 +93,13 @@ class CommandHandlers:
         self.host.renderer.print_heading("交互说明")
         self.host.renderer.print_table(act_table)
 
-    def handle_reset(self, args: list[str] | None = None) -> None:
+    async def handle_reset(self, args: list[str] | None = None) -> None:
         """重置工作台并展示保留数据的边界。"""
         del args
         runtime = self._require_runtime()
         if runtime is None:
             return
-        self.host.reset_project_state(self._require_displayed())
+        await self.host.reset_project_state(self._require_displayed())
         self.host.renderer.print_success(
             "项目工作台已重置；项目会话、项目笔记、导出和终端历史已保留。"
             "如需清空 Memory，请执行 /memory clear --confirm。"
@@ -110,12 +112,12 @@ class CommandHandlers:
             self.host.renderer, self.host.settings, self.host.scanners
         ).render_scanners(self.host.repo_root)
 
-    def handle_quit(self, args: list[str] | None = None) -> None:
+    async def handle_quit(self, args: list[str] | None = None) -> None:
         """完成退出收尾，再结束 CLI 进程。"""
         del args
-        self.host.request_exit()
+        await self.host.request_exit()
 
-    def handle_init(self, args: list[str] | None = None) -> None:
+    async def handle_init(self, args: list[str] | None = None) -> None:
         """准备受管扫描器并重建索引；保留当前任务。"""
         del args
         if self.host.repo_root is None:
@@ -123,12 +125,12 @@ class CommandHandlers:
             return
 
         self.host.renderer.print_step("正在初始化 AutoPatch-J 环境...")
-        self.host.initialize_runtime(self.host.repo_root)
+        await self.host.initialize_runtime(self.host.repo_root)
         runtime = self._require_runtime()
         if runtime is None:
             return
 
-        outcome = runtime.initialize()
+        outcome = await project_lifecycle.initialize_project(runtime)
         self.host.renderer.print_success(
             f"扫描器 {outcome.scanner.status}：{outcome.scanner.message}"
         )
@@ -164,35 +166,36 @@ class CommandHandlers:
         if self.host.runtime is None:
             self.host.renderer.print_error(self.host.runtime_unavailable_reason)
 
-    def handle_new(self, args: list[str] | None = None) -> None:
+    async def handle_new(self, args: list[str] | None = None) -> None:
         """归档项目会话、清理待审草案和临时要求，保留长期笔记。"""
         del args
         runtime = self._require_runtime()
         if runtime is None:
             return
 
-        conversation_id = runtime.new_conversation(self._require_displayed())
+        conversation_id = await project_lifecycle.new_conversation(
+            runtime, self._require_displayed()
+        )
         self.host.renderer.print_success(
             f"已开启新项目会话：{conversation_id}；项目笔记已保留。"
         )
 
-    def handle_memory(self, args: list[str] | None = None) -> None:
+    async def handle_memory(self, args: list[str] | None = None) -> None:
         """执行显式笔记管理操作；冲突或存储异常准确显示为未完成。"""
         runtime = self._require_runtime()
         if runtime is None:
             return
         command, *rest = args or [""]
-        run = runtime.model_runtime.run
         notebook = runtime.memory
         renderer = self.host.renderer
         try:
             if command in {"status", "list"} and not rest:
-                paths = run(notebook.paths())
+                paths = await notebook.paths()
                 renderer.print_agent_text(
                     "项目笔记：" + ("、".join(paths) if paths else "空")
                 )
             elif command == "show" and len(rest) <= 1:
-                item = run(notebook.show(rest[0] if rest else "MEMORY.md"))
+                item = await notebook.show(rest[0] if rest else "MEMORY.md")
                 renderer.print_agent_text(
                     item.content
                     if item
@@ -201,22 +204,22 @@ class CommandHandlers:
                     )
                 )
             elif command == "forget" and len(rest) == 1:
-                run(notebook.forget(rest[0]))
+                (await io_lifecycle.finish_io(notebook.forget(rest[0])))
                 renderer.print_success(
                     "笔记已删除；项目会话中的历史内容仍保留。"
                 )
             elif command == "clear" and rest == ["--confirm"]:
-                run(notebook.clear())
+                (await io_lifecycle.finish_io(notebook.clear()))
                 renderer.print_success(
                     "项目笔记已清空；项目会话、导出和终端历史仍保留。"
                 )
             elif command == "export" and not rest:
-                destination = run(notebook.export())
+                destination = await io_lifecycle.finish_io(notebook.export())
                 renderer.print_success(f"项目笔记已导出：{destination}")
             else:
                 renderer.print_error(error_messages.MEMORY_USAGE)
         except (
-            core_memory.MemoryInputError,
+            memory.MemoryInputError,
             sdk_memory.MemoryConflictError,
         ) as exc:
             for note in getattr(exc, "__notes__", ()):
@@ -232,8 +235,11 @@ class CommandHandlers:
             raise models.RepairError(error_messages.REVIEW_REQUIRED)
         return self.displayed_state
 
-    def _require_runtime(self) -> project_runtime.ProjectRuntime | None:
-        if self.host.runtime is None or self.host.runtime.model_runtime.closed:
+    def _require_runtime(self) -> project_session.ProjectSession | None:
+        if (
+            self.host.runtime is None
+            or self.host.runtime.model_connection.closed
+        ):
             self.host.renderer.print_error(
                 self.host.runtime_unavailable_reason
                 or error_messages.RUNTIME_CLOSED

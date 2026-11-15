@@ -15,8 +15,8 @@ from typing import Literal
 import certifi
 import filelock
 
-from autopatch_j import config
 from autopatch_j import error_messages
+from autopatch_j.source import paths as repository_paths
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -241,7 +241,9 @@ def build_semgrep_subprocess_env(repo_root: pathlib.Path) -> dict[str, str]:
     """为扫描进程准备独立配置与缓存目录，默认关闭 metrics。"""
     env = os.environ.copy()
     runtime_root = (
-        config.get_project_state_dir(repo_root) / "runtime" / "semgrep"
+        repository_paths.get_project_state_dir(repo_root)
+        / "runtime"
+        / "semgrep"
     )
     config_home = runtime_root / "config"
     cache_home = runtime_root / "cache"

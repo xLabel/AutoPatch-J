@@ -3,6 +3,7 @@
 from collections.abc import Awaitable
 from collections.abc import Callable
 import dataclasses
+import inspect
 import json
 from typing import Any
 
@@ -12,8 +13,8 @@ from pydantic_ai.models import openai as sdk_model
 from pydantic_ai.profiles import openai as sdk_profile
 from pydantic_ai.providers import openai as sdk_provider
 
+from autopatch_j.llm import connection as model_connection
 from autopatch_j.llm import context_window
-from autopatch_j.llm import runtime
 
 AsyncClientClass = openai.AsyncOpenAI
 
@@ -38,14 +39,16 @@ class ScriptedModel:
         # 原始 SDK wire JSON，业务状态仍由真实组件负责。
         self.requests: list[dict[str, Any]] = []
         self.summary_reply: Reply | None = None
-        self.before_reply: Callable[[], None] | None = None
+        self.before_reply: Callable[[], Awaitable[None] | None] | None = None
         self.before_response: Callable[[], Awaitable[None]] | None = None
 
-    def handle(self, request: httpx.Request) -> httpx.Response:
+    async def handle(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         self.requests.append(body)
         if self.before_reply is not None:
-            self.before_reply()
+            callback = self.before_reply()
+            if inspect.isawaitable(callback):
+                await callback
         reply = (
             self.summary_reply
             if not body.get("stream") and self.summary_reply is not None
@@ -124,9 +127,9 @@ class ScriptedModel:
     async def async_handle(self, request: httpx.Request) -> httpx.Response:
         if self.before_response is not None:
             await self.before_response()
-        return self.handle(request)
+        return await self.handle(request)
 
-    def runtime(self) -> runtime.ModelRuntime:
+    async def connection(self) -> model_connection.ModelConnection:
         client = AsyncClientClass(
             api_key="offline-placeholder",
             base_url="https://offline.test",
@@ -142,7 +145,7 @@ class ScriptedModel:
                 openai_chat_streaming_requires_finish_reason=True,
             ),
         )
-        return runtime.ModelRuntime(
+        return model_connection.ModelConnection(
             model,
             context_window.resolve_context_profile(model="deepseek-flash"),
             client,

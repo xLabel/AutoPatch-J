@@ -8,9 +8,9 @@ import sqlite3
 
 import pytest
 
-from autopatch_j.core.project import java_ast
-from autopatch_j.core.project import java_paths
-from autopatch_j.core.project import symbol_index
+from autopatch_j.source import index as symbol_index
+from autopatch_j.source.java import ast as java_ast
+from autopatch_j.source.java import paths as java_paths
 
 
 def test_rebuild_index_and_stats(tmp_path: pathlib.Path):

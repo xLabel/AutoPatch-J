@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from collections.abc import Awaitable
+import inspect
 import pathlib
 import re
 from typing import Callable
 from typing import override
 
 import prompt_toolkit
+from prompt_toolkit import application as prompt_application
 from prompt_toolkit import buffer as prompt_buffer
 from prompt_toolkit import completion as prompt_completion
 from prompt_toolkit import history as prompt_toolkit_history
@@ -20,7 +23,7 @@ from prompt_toolkit.key_binding import key_processor
 
 from autopatch_j import error_messages
 from autopatch_j.cli import completer
-from autopatch_j.core.project import symbols
+from autopatch_j.source import symbols
 
 
 class _CliHistory(prompt_toolkit_history.FileHistory):
@@ -68,7 +71,7 @@ class _CliHistory(prompt_toolkit_history.FileHistory):
             self.store_string(string)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             self.write_failed = True
-            # accept_handler 已接受输入；由同步主循环在执行业务前报告。
+            # accept_handler 已接受输入；由主循环在执行业务前报告。
             self.pending_errors.append(("输入历史保存", exc))
         else:
             self._loaded_strings.insert(0, string)
@@ -81,13 +84,103 @@ class CliInputController:
         self,
         index_search: Callable[[str], list[symbols.SymbolIndexEntry]],
         repo_root: pathlib.Path | None,
-        on_error: Callable[[str, Exception], Awaitable[None]] | None = None,
+        on_error: (
+            Callable[[str, Exception], Awaitable[None] | None] | None
+        ) = None,
     ) -> None:
         self._index_search = index_search
         self._repo_root = repo_root
         self._on_error = on_error
-        self._completer = completer.AutoPatchCompleter(index_search, on_error)
+        self._completer = completer.AutoPatchCompleter(
+            index_search, self._report_input_error
+        )
         self._history: _CliHistory | None = None
+        self._active_input_application: object | None = None
+        self._bound_buffer: prompt_buffer.Buffer | None = None
+
+    async def _report_input_error(self, operation: str, exc: Exception) -> None:
+        """安全展示后台错误；基本输出失败时终止当前输入应用。"""
+        # 错误展示自身失败时，必须结束输入应用并交外层收尾。
+        # pylint: disable=broad-exception-caught
+        if self._on_error is None:
+            raise exc
+        try:
+            async with prompt_application.in_terminal():
+                outcome = self._on_error(operation, exc)
+                if inspect.isawaitable(outcome):
+                    await outcome
+        except (
+            Exception
+        ) as output_error:  # pylint: disable=broad-exception-caught
+            application = current.get_app_or_none()
+            if application is None or application.is_done:
+                raise
+            application.exit(exception=output_error)
+
+    def prepare_prompt(
+        self, unused_buffer: prompt_buffer.Buffer | None = None
+    ) -> None:
+        """接管原生输入应用的未处理后台错误，避免默认堆栈和回车弹屏。"""
+        application = current.get_app_or_none()
+        if (
+            application is None
+            or not application.is_running
+            or application is self._active_input_application
+        ):
+            return
+        self._active_input_application = application
+        loop = asyncio.get_running_loop()
+        reported = False
+
+        def report(
+            unused_loop: asyncio.AbstractEventLoop, context: dict[str, object]
+        ) -> None:
+            nonlocal reported
+            error = context.get("exception")
+            if isinstance(error, BaseException) and not isinstance(
+                error, Exception
+            ):
+                if not application.is_done:
+                    application.exit(exception=error)
+                return
+            if reported:
+                return
+            reported = True
+            if not isinstance(error, Exception):
+                error = RuntimeError(error_messages.INTERNAL_FAILURE)
+            if application.is_done:
+                loop.create_task(
+                    self._report_input_error("输入辅助功能", error)
+                )
+            else:
+                application.create_background_task(
+                    self._report_input_error("输入辅助功能", error)
+                )
+
+        loop.set_exception_handler(report)
+
+    async def read_input(
+        self,
+        session: prompt_toolkit.PromptSession[str],
+        message: prompt_toolkit.HTML,
+    ) -> str:
+        """异步读取一条输入，临时接管本次 prompt 的后台异常。"""
+        buffer = session.default_buffer
+        if (
+            isinstance(buffer, prompt_buffer.Buffer)
+            and buffer is not self._bound_buffer
+        ):
+            buffer.on_text_changed += self.prepare_prompt
+            self._bound_buffer = buffer
+        self._active_input_application = None
+        loop = asyncio.get_running_loop()
+        previous_handler = loop.get_exception_handler()
+        try:
+            return await session.prompt_async(
+                message, pre_run=self.prepare_prompt
+            )
+        finally:
+            loop.set_exception_handler(previous_handler)
 
     def resume_path_completion(self) -> None:
         self._completer.path_completion_failed = False
@@ -134,7 +227,7 @@ class CliInputController:
         if self._repo_root:
             path = self._repo_root / ".autopatch-j" / "history.txt"
             if self._on_error is not None:
-                self._history = _CliHistory(path, self._on_error)
+                self._history = _CliHistory(path, self._report_input_error)
                 history = self._history
             else:
                 history = prompt_toolkit_history.FileHistory(str(path))

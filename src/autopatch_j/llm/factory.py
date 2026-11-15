@@ -1,6 +1,5 @@
 """从显式项目配置装配 SDK；此处不发送模型请求。"""
 
-import asyncio
 import os
 
 import openai
@@ -10,12 +9,12 @@ from pydantic_ai.providers import openai as openai_provider
 
 from autopatch_j import config
 from autopatch_j import error_messages
-from autopatch_j.llm import runtime
+from autopatch_j.llm import connection
 
 
-def build_model_runtime(
+async def build_model_connection(
     app_config: config.AppConfig,
-) -> runtime.ModelRuntime:
+) -> connection.ModelConnection:
     """配置完整有效才装配模型；失败不创建本地替代运行时。"""
     # 任意次生客户端关闭故障都只补充到原装配异常。
     # pylint: disable=broad-exception-caught
@@ -38,12 +37,11 @@ def build_model_runtime(
                 openai_chat_streaming_requires_finish_reason=True,
             ),
         )
-        return runtime.ModelRuntime(model, profile, client)
+        return connection.ModelConnection(model, profile, client)
     except BaseException as exc:
         # 收尾故障不能覆盖装配阶段的原始失败。
         try:
-            with asyncio.Runner() as runner:
-                runner.run(client.close())
+            await client.close()
         except (
             Exception
         ) as close_error:  # pylint: disable=broad-exception-caught

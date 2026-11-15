@@ -1,6 +1,7 @@
 """从实际 CLI 入口验证人工动作、任务保留和资源收尾。"""
 
 import asyncio
+from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Iterator
 import dataclasses
@@ -16,47 +17,56 @@ from pydantic_ai import exceptions as sdk_errors
 from pydantic_ai import messages
 import pytest
 
+from autopatch_j import atomic_files
 from autopatch_j import config as autopatch_j_config
-from autopatch_j.cli import app
+from autopatch_j.agent import conversations
 from autopatch_j.cli import commands
 from autopatch_j.cli import render
-from autopatch_j.core import conversations
-from autopatch_j.core.project import java_ast
-from autopatch_j.core.project import java_symbols
-from autopatch_j.core.repair import files
-from autopatch_j.core.repair import models
-from autopatch_j.core.repair import service
+from autopatch_j.cli import terminal as cli_terminal
+from autopatch_j.llm import connection as model_connection
 from autopatch_j.llm import factory
-from autopatch_j.llm import runtime as model_runtime
+from autopatch_j.repair import models
+from autopatch_j.repair import tasks
 from autopatch_j.scanners.semgrep import runtime as scanner_runtime
+from autopatch_j.source.java import ast as java_ast
+from autopatch_j.source.java import symbols as java_symbols
+from tests import async_helpers
 from tests import cli_helpers
+from tests import repair_helpers
+from tests import scan_helpers
 from tests import sdk_fakes
-from tests import test_patch_verification
-from tests import test_repair
 
 
-def test_saved_apply_failure_is_visible_after_cli_reload(cli, tmp_path):
+@async_helpers.async_case
+async def test_saved_apply_failure_is_visible_after_cli_reload(cli, tmp_path):
+    await cli.start()
     cli.renderer = render.CliRenderer()
     cli.welcome_presenter.renderer = cli.renderer
-    repair, pending_state = test_repair.pending(tmp_path)
+    unused_repair, pending_state, applier = await repair_helpers.pending(
+        tmp_path
+    )
     (tmp_path / "A.java").write_text("class A { int external; }")
-    refused = repair.apply(pending_state)
+    refused = await applier.apply(pending_state)
 
     def before_input(command, state, output):
         assert command is None
         assert state.last_apply_error == refused.message
         assert refused.message in output
 
-    cli_helpers.drive_terminal(cli, [], before_input)
+    (await cli_helpers.drive_terminal(cli, [], before_input))
 
 
-def test_applied_display_marks_historical_evidence_after_source_change(
+@async_helpers.async_case
+async def test_applied_display_marks_historical_evidence_after_source_change(
     cli, tmp_path
 ):
+    await cli.start()
     cli.renderer = render.CliRenderer()
     cli.welcome_presenter.renderer = cli.renderer
-    repair, pending_state = test_repair.pending(tmp_path)
-    repair.apply(pending_state)
+    unused_repair, pending_state, applier = await repair_helpers.pending(
+        tmp_path
+    )
+    (await applier.apply(pending_state))
     (tmp_path / "A.java").write_text("class A { int external; }")
 
     def before_input(command, state, output):
@@ -64,80 +74,88 @@ def test_applied_display_marks_historical_evidence_after_source_change(
         assert "当时保存的验证结果" in output
         assert "旧结论不能作为当前通过" in output
 
-    cli_helpers.drive_terminal(cli, [], before_input)
+    (await cli_helpers.drive_terminal(cli, [], before_input))
 
 
 @pytest.fixture(name="cli")
 def make_cli(
     tmp_path: pathlib.Path,
     fake_llm_factory: Callable[
-        [autopatch_j_config.AppConfig], model_runtime.ModelRuntime
+        [autopatch_j_config.AppConfig],
+        Awaitable[model_connection.ModelConnection],
     ],
     monkeypatch: pytest.MonkeyPatch,
-) -> Iterator[app.AutoPatchCli]:
+) -> Iterator[cli_terminal.AutoPatchCli]:
     (tmp_path / "pom.xml").write_text("<project/>")
-    monkeypatch.setattr(factory, "build_model_runtime", fake_llm_factory)
-    monkeypatch.setattr(app.signal, "signal", lambda *args: None)
-    result = app.AutoPatchCli(tmp_path, autopatch_j_config.AppConfig())
+    monkeypatch.setattr(factory, "build_model_connection", fake_llm_factory)
+    monkeypatch.setattr(cli_terminal.signal, "signal", lambda *args: None)
+    result = cli_terminal.AutoPatchCli(tmp_path, autopatch_j_config.AppConfig())
     result.renderer = mock.MagicMock()
     result.command_router.renderer = result.renderer
-    assert result.runtime is not None
-    assert result.input_router is not None
-    result.input_router.renderer = result.renderer
     yield result
-    result.clear_runtime()
+    asyncio.run(result.clear_runtime())
 
 
-def pending(cli: app.AutoPatchCli, root: pathlib.Path) -> models.RepairState:
+async def pending(
+    cli: cli_terminal.AutoPatchCli, root: pathlib.Path
+) -> models.RepairState:
     (root / "A.java").write_text("class A { int n = 1; }")
     assert cli.runtime is not None
     repair = cli.runtime.repair
     initial = repair.store.load()
-    current = repair.commit(initial, repair.start(initial, "fix", ("A.java",)))
-    current = repair.approve_scope(current)
+    current = await repair.commit(
+        initial, (repair.start(initial, "fix", ("A.java",)))
+    )
+    current = await repair.approve_scope(current)
     edit = models.FileEdit(
         path="A.java",
         replacements=(models.Replacement(old_text="n = 1", new_text="n = 2"),),
     )
-    return repair.commit(current, repair.prepare(current, (edit,), "fix"))
+    return await repair.commit(current, repair.prepare(current, (edit,), "fix"))
 
 
-def test_init_keeps_pending_task(cli, tmp_path, monkeypatch):
-    current = pending(cli, tmp_path)
+@async_helpers.async_case
+async def test_init_keeps_pending_task(cli, tmp_path, monkeypatch):
+    await cli.start()
+    current = await pending(cli, tmp_path)
     ready = scanner_runtime.RuntimeStatus("ready", "1.160.0", "1.160.0")
     monkeypatch.setattr(
         scanner_runtime,
         "install_managed_semgrep_runtime",
         lambda *args, **kwargs: ready,
     )
-    cli.command_handlers.handle_init()
+    (await cli.command_handlers.handle_init())
     assert cli.runtime.repair.store.load() == current
 
 
-def test_init_is_the_only_index_command_and_refreshes_existing_index(
+@async_helpers.async_case
+async def test_init_is_the_only_index_command_and_refreshes_existing_index(
     cli, tmp_path, monkeypatch
 ):
+    await cli.start()
     ready = scanner_runtime.RuntimeStatus("ready", "1.160.0", "1.160.0")
     monkeypatch.setattr(
         scanner_runtime,
         "install_managed_semgrep_runtime",
         lambda *args, **kwargs: ready,
     )
-    cli.command_handlers.handle_init()
+    (await cli.command_handlers.handle_init())
     (tmp_path / "Added.java").write_text("interface Added {}")
-    cli.command_handlers.handle_init()
+    (await cli.command_handlers.handle_init())
     assert cli.runtime.symbol_index.search("Added").entries
     names = {command.name for command in commands.CLI_COMMANDS}
     assert "/init" in names and "/reindex" not in names
     cli.renderer.reset_mock()
-    cli.command_router.handle_command("/reindex")
+    (await cli.command_router.handle_command("/reindex"))
     cli.renderer.print_error.assert_called_once()
 
 
-def test_init_parser_failure_stops_without_partial_success(
+@async_helpers.async_case
+async def test_init_parser_failure_stops_without_partial_success(
     cli, tmp_path, monkeypatch
 ):
-    current = pending(cli, tmp_path)
+    await cli.start()
+    current = await pending(cli, tmp_path)
     ready = scanner_runtime.RuntimeStatus("ready", "1.160.0", "1.160.0")
     monkeypatch.setattr(
         scanner_runtime,
@@ -150,36 +168,48 @@ def test_init_parser_failure_stops_without_partial_success(
         side_effect=RuntimeError("parser unavailable"),
     ):
         with pytest.raises(RuntimeError, match="parser unavailable"):
-            cli.command_handlers.handle_init()
+            (await cli.command_handlers.handle_init())
     cli.renderer.print_success.assert_not_called()
     assert cli.runtime.repair.store.load() == current
 
 
-def test_apply_uses_displayed_version_not_newly_loaded_selection(cli, tmp_path):
-    displayed = pending(cli, tmp_path)
+@async_helpers.async_case
+async def test_apply_uses_displayed_version_not_newly_loaded_selection(
+    cli, tmp_path
+):
+    await cli.start()
+    displayed = await pending(cli, tmp_path)
     repair = cli.runtime.repair
     new_edit = models.FileEdit(
         path="A.java",
         replacements=(models.Replacement(old_text="n = 1", new_text="n = 3"),),
     )
-    current = repair.commit(
+    current = await repair.commit(
         displayed, repair.prepare(displayed, (new_edit,), "new proposal")
     )
     with pytest.raises(models.StateConflict):
-        cli.input_router.handle_input("apply", displayed)
+        (await cli.input_router.handle_input("apply", displayed))
     assert repair.store.load() == current
     assert b"n = 1" in (tmp_path / "A.java").read_bytes()
 
 
-def test_display_previews_every_file_and_does_not_hide_unverified(
+@async_helpers.async_case
+async def test_display_previews_every_file_and_does_not_hide_unverified(
     cli, tmp_path
 ):
-    current = pending(cli, tmp_path)
+    await cli.start()
+    cli.renderer.print_repair.side_effect = (
+        lambda state, **options: render.CliRenderer.print_repair(
+            cli.renderer, state, **options
+        )
+    )
+    current = await pending(cli, tmp_path)
     assert current.proposal is not None
     cli.prompt_session = mock.MagicMock()
-    cli.prompt_session.prompt.side_effect = EOFError()
+    cli.prompt_session.prompt_async = mock.AsyncMock()
+    cli.prompt_session.prompt_async.side_effect = EOFError()
     cli.welcome_presenter = mock.MagicMock()
-    cli.run()
+    (await cli.run())
     assert (
         cli.renderer.print_diff.call_args.args[0]
         == current.proposal.files[0].diff
@@ -189,79 +219,91 @@ def test_display_previews_every_file_and_does_not_hide_unverified(
     )
 
 
-def test_new_and_reset_keep_notes_history_and_lock(cli, tmp_path):
-    current = pending(cli, tmp_path)
+@async_helpers.async_case
+async def test_new_and_reset_keep_notes_history_and_lock(cli, tmp_path):
+    await cli.start()
+    current = await pending(cli, tmp_path)
     state_dir = tmp_path / ".autopatch-j"
     (state_dir / "memory.db").write_bytes(b"legacy user data")
     (state_dir / "history.txt").write_text("commands")
     lock = state_dir / "repair.lock"
     assert lock.exists()
-    cli.runtime.model_runtime.run(
-        cli.runtime.memory.store.write(
+    (
+        await cli.runtime.memory.store.write(
             "project/main/MEMORY.md",
             "confirmed preference",
             expected_version=None,
         )
     )
     cli.command_handlers.displayed_state = current
-    cli.command_handlers.handle_new()
+    (await cli.command_handlers.handle_new())
     assert cli.runtime.repair.store.load().version > current.version
-    assert (
-        cli.runtime.model_runtime.run(cli.runtime.memory.show()).content
-        == "confirmed preference"
-    )
+    assert (await cli.runtime.memory.show()).content == "confirmed preference"
     cli.command_handlers.displayed_state = cli.runtime.repair.store.load()
-    cli.command_handlers.handle_reset()
+    (await cli.command_handlers.handle_reset())
     assert cli.runtime is None
     assert lock.exists()
     assert (state_dir / "memory.db").read_bytes() == b"legacy user data"
     assert (state_dir / "history.txt").read_text() == "commands"
 
 
-def test_command_router_rejects_unknown_args_and_bad_quoting(cli):
+@async_helpers.async_case
+async def test_command_router_rejects_unknown_args_and_bad_quoting(cli):
+    await cli.start()
     for text in ("/status extra", "/unknown", '/memory "unterminated'):
-        cli.command_router.handle_command(text)
+        (await cli.command_router.handle_command(text))
     assert cli.command_handlers.host.renderer.print_error.call_count == 3
 
 
-def test_cli_loop_preserves_pending_on_read_question_and_closes(
+@async_helpers.async_case
+async def test_cli_loop_preserves_pending_on_read_question_and_closes(
     tmp_path, sdk_scenario, monkeypatch
 ):
     (tmp_path / "pom.xml").write_text("<project/>")
     (tmp_path / "A.java").write_text("class A { int n = 1; }")
     scenario = sdk_scenario([sdk_fakes.Reply(text="只是说明，提案仍待审。")])
     monkeypatch.setattr(
-        factory, "build_model_runtime", lambda settings: scenario.runtime()
+        factory,
+        "build_model_connection",
+        lambda settings: (scenario.connection()),
     )
-    monkeypatch.setattr(app.signal, "signal", lambda *args: None)
-    cli = app.AutoPatchCli(tmp_path, autopatch_j_config.AppConfig())
-    current = pending(cli, tmp_path)
+    monkeypatch.setattr(cli_terminal.signal, "signal", lambda *args: None)
+    cli = cli_terminal.AutoPatchCli(tmp_path, autopatch_j_config.AppConfig())
+    await cli.start()
+    current = await pending(cli, tmp_path)
     cli.renderer = mock.MagicMock()
     assert cli.input_router is not None
     cli.input_router.renderer = cli.renderer
     cli.welcome_presenter = mock.MagicMock()
     cli.prompt_session = mock.MagicMock()
-    cli.prompt_session.prompt.side_effect = ["解释 @A.java 的改动", EOFError()]
-    assert cli.run() == 0
+    cli.prompt_session.prompt_async = mock.AsyncMock()
+    cli.prompt_session.prompt_async.side_effect = [
+        "解释 @A.java 的改动",
+        EOFError(),
+    ]
+    assert (await cli.run()) == 0
     assert cli.runtime is not None
-    assert cli.runtime.model_runtime.closed
+    assert cli.runtime.model_connection.closed
     assert cli.runtime.repair.store.load() == current
 
 
 @pytest.mark.parametrize("debug", [False, True])
-def test_provider_error_details_respect_debug_boundary(cli, debug):
+@async_helpers.async_case
+async def test_provider_error_details_respect_debug_boundary(cli, debug):
+    await cli.start()
     cli.settings = dataclasses.replace(cli.settings, debug_mode=debug)
     cli.prompt_session = mock.MagicMock()
-    cli.prompt_session.prompt.side_effect = [
+    cli.prompt_session.prompt_async = mock.AsyncMock()
+    cli.prompt_session.prompt_async.side_effect = [
         "调查代码",
         "/help",
         EOFError(),
     ]
     cli.welcome_presenter = mock.MagicMock()
-    cli.input_router.handle_input = mock.Mock(
+    cli.input_router.handle_input = mock.AsyncMock(
         side_effect=RuntimeError("provider body private-marker")
     )
-    assert cli.run() == 0
+    assert (await cli.run()) == 0
     shown = str(cli.renderer.print_error.call_args_list) + str(
         cli.renderer.print_plain.call_args_list
     )
@@ -269,10 +311,12 @@ def test_provider_error_details_respect_debug_boundary(cli, debug):
 
 
 @pytest.mark.parametrize("failure", ["corrupt", "unreadable"])
-def test_state_failure_after_input_keeps_help_without_reset(
+@async_helpers.async_case
+async def test_state_failure_after_input_keeps_help_without_reset(
     cli, tmp_path, monkeypatch, failure
 ):
-    pending(cli, tmp_path)
+    await cli.start()
+    (await pending(cli, tmp_path))
     runtime = cli.runtime
     store = runtime.repair.store
     original_load = store.load
@@ -298,21 +342,22 @@ def test_state_failure_after_input_keeps_help_without_reset(
             store.path.write_bytes(broken_bytes)
         if command == "/help":
             assert cli.command_handlers.displayed_state is None
-            assert not runtime.model_runtime.closed
+            assert not runtime.model_connection.closed
         if command is None:
             raise EOFError
         return command
 
     monkeypatch.setattr(store, "load", load)
     cli.prompt_session = mock.MagicMock()
-    cli.prompt_session.prompt.side_effect = prompt
+    cli.prompt_session.prompt_async = mock.AsyncMock()
+    cli.prompt_session.prompt_async.side_effect = prompt
     cli.welcome_presenter = mock.MagicMock()
 
-    assert cli.run() == 0
+    assert (await cli.run()) == 0
     assert loads == 2
-    assert cli.prompt_session.prompt.call_count == 3
+    assert cli.prompt_session.prompt_async.call_count == 3
     cli.renderer.print_error.assert_called_once()
-    assert runtime.model_runtime.closed
+    assert runtime.model_connection.closed
     assert store.path.read_bytes() == broken_bytes
     assert (tmp_path / "A.java").read_text() == "class A { int n = 1; }"
 
@@ -330,7 +375,8 @@ def test_state_failure_after_input_keeps_help_without_reset(
         "state",
     ],
 )
-def test_operational_fault_stops_agent_and_accepts_help(
+@async_helpers.async_case
+async def test_operational_fault_stops_agent_and_accepts_help(
     tmp_path, monkeypatch, sdk_scenario, fault
 ):
     (tmp_path / "A.java").write_text("class A {}")
@@ -348,16 +394,20 @@ def test_operational_fault_stops_agent_and_accepts_help(
     )
     scenario = sdk_scenario(replies)
     monkeypatch.setattr(
-        factory, "build_model_runtime", lambda _cfg: scenario.runtime()
+        factory, "build_model_connection", lambda _cfg: (scenario.connection())
     )
-    monkeypatch.setattr(app.signal, "signal", lambda *args: None)
-    terminal = app.AutoPatchCli(tmp_path, autopatch_j_config.AppConfig())
+    monkeypatch.setattr(cli_terminal.signal, "signal", lambda *args: None)
+    terminal = cli_terminal.AutoPatchCli(
+        tmp_path, autopatch_j_config.AppConfig()
+    )
+    await terminal.start()
     terminal.renderer = mock.MagicMock()
     terminal.welcome_presenter = mock.MagicMock()
     assert terminal.input_router is not None
     terminal.input_router.renderer = terminal.renderer
     terminal.prompt_session = mock.MagicMock()
-    terminal.prompt_session.prompt.side_effect = [
+    terminal.prompt_session.prompt_async = mock.AsyncMock()
+    terminal.prompt_session.prompt_async.side_effect = [
         "调查代码",
         "/help",
         EOFError(),
@@ -387,9 +437,9 @@ def test_operational_fault_stops_agent_and_accepts_help(
         monkeypatch.setattr(runtime.symbol_index, "search", failed)
     else:
         runtime.repair.store.path.write_text('{"broken":true}')
-    assert terminal.run() == 0
-    assert runtime.model_runtime.closed
-    assert terminal.prompt_session.prompt.call_count == 3
+    assert (await terminal.run()) == 0
+    assert runtime.model_connection.closed
+    assert terminal.prompt_session.prompt_async.call_count == 3
     assert len(scenario.requests) == (
         0 if fault in {"state", "memory", "history_read"} else 1
     )
@@ -401,101 +451,113 @@ def test_operational_fault_stops_agent_and_accepts_help(
         )
 
 
-def test_close_failure_makes_normal_cli_exit_nonzero(cli, monkeypatch):
-    original = cli.runtime.model_runtime.close
+@async_helpers.async_case
+async def test_close_failure_makes_normal_cli_exit_nonzero(cli, monkeypatch):
+    await cli.start()
+    original = cli.runtime.model_connection.aclose
 
-    def failed():
-        original()
+    async def failed():
+        await original()
         raise OSError("close failed")
 
-    monkeypatch.setattr(cli.runtime.model_runtime, "close", failed)
+    monkeypatch.setattr(cli.runtime.model_connection, "aclose", failed)
     cli.welcome_presenter = mock.MagicMock()
     cli.prompt_session = mock.MagicMock()
-    cli.prompt_session.prompt.side_effect = EOFError
-    assert cli.run() == 1
-    assert cli.runtime.model_runtime.closed
+    cli.prompt_session.prompt_async = mock.AsyncMock()
+    cli.prompt_session.prompt_async.side_effect = EOFError
+    assert (await cli.run()) == 1
+    assert cli.runtime.model_connection.closed
     # 恢复正常的幂等 close，交 fixture 完成收尾。
-    monkeypatch.setattr(cli.runtime.model_runtime, "close", original)
+    monkeypatch.setattr(cli.runtime.model_connection, "aclose", original)
 
 
-def test_applied_snapshot_read_fault_keeps_prompt_and_facts(cli, tmp_path):
-    repair, state = test_repair.pending(tmp_path)
-    repair.apply(state)
+@async_helpers.async_case
+async def test_applied_snapshot_read_fault_keeps_prompt_and_facts(
+    cli, tmp_path
+):
+    await cli.start()
+    repair, state, applier = await repair_helpers.pending(tmp_path)
+    (await applier.apply(state))
     saved = repair.store.load()
     (tmp_path / "A.java").unlink()
     cli.welcome_presenter = mock.MagicMock()
     cli.prompt_session = mock.MagicMock()
-    cli.prompt_session.prompt.side_effect = ["/help", EOFError()]
-    assert cli.run() == 0
-    assert cli.prompt_session.prompt.call_count == 2
-    assert cli.runtime.model_runtime.closed
+    cli.prompt_session.prompt_async = mock.AsyncMock()
+    cli.prompt_session.prompt_async.side_effect = ["/help", EOFError()]
+    assert (await cli.run()) == 0
+    assert cli.prompt_session.prompt_async.call_count == 2
+    assert cli.runtime.model_connection.closed
     assert repair.store.load() == saved
     reported = str(cli.renderer.print_plain.call_args_list)
     assert "applied" in reported and "已写入" in reported
     assert "源码" in str(cli.renderer.print_error.call_args_list)
 
 
-def test_memory_command_backend_value_error_accepts_next_command(
+@async_helpers.async_case
+async def test_memory_command_backend_value_error_accepts_next_command(
     cli, monkeypatch
 ):
+    await cli.start()
+
     async def failed():
         raise ValueError("invalid stored metadata")
 
     monkeypatch.setattr(cli.runtime.memory, "paths", failed)
     cli.welcome_presenter = mock.MagicMock()
     cli.prompt_session = mock.MagicMock()
-    cli.prompt_session.prompt.side_effect = [
+    cli.prompt_session.prompt_async = mock.AsyncMock()
+    cli.prompt_session.prompt_async.side_effect = [
         "/memory list",
         "/help",
         EOFError(),
     ]
-    assert cli.run() == 0
-    assert cli.runtime.model_runtime.closed
-    assert cli.prompt_session.prompt.call_count == 3
+    assert (await cli.run()) == 0
+    assert cli.runtime.model_connection.closed
+    assert cli.prompt_session.prompt_async.call_count == 3
     cli.renderer.print_error.assert_called_once()
 
 
 @pytest.mark.parametrize(
     "fault", ["preflight", "second_write", "progress_save", "rescan"]
 )
-def test_apply_fault_keeps_cli_with_real_file_facts(
+@async_helpers.async_case
+async def test_apply_fault_keeps_cli_with_real_file_facts(
     cli, tmp_path, monkeypatch, fault
 ):
+    await cli.start()
     source = "class A { int n = 1; }"
     (tmp_path / "A.java").write_text(source)
     (tmp_path / "B.java").write_text("class B { int n = 1; }")
     runtime = cli.runtime
     repair = runtime.repair
     scanner = mock.MagicMock()
-    scanner.scan.return_value = test_patch_verification.scanner_result(
-        [test_patch_verification.warning(source, "n = 1")]
+    scanner.scan.return_value = scan_helpers.scanner_result(
+        [scan_helpers.warning(source, "n = 1")]
     )
-    repair.scanner = scanner
+    runtime.patch_applier.scanner = scanner
     runtime.evidence.scanner = scanner
     baseline = repair.store.load()
-    current = repair.commit(
-        baseline, repair.start(baseline, "fix", ("A.java", "B.java"))
+    current = await repair.commit(
+        baseline, (repair.start(baseline, "fix", ("A.java", "B.java")))
     )
-    current = repair.approve_scope(current)
+    current = await repair.approve_scope(current)
     record = runtime.evidence.scan(("A.java",))
     target, _ = runtime.evidence.finding(f"{record.id}:F1")
-    state = repair.commit(
+    state = await repair.commit(
         current,
         repair.prepare(
             current,
             tuple(
-                test_repair.edit(name, ("n = 1", "n = 2"))
+                repair_helpers.edit(name, ("n = 1", "n = 2"))
                 for name in current.write_paths
             ),
             "完整修复",
             target,
         ),
     )
-    scanner.scan.return_value = test_patch_verification.scanner_result(
-        [], "error"
-    )
+    scanner.scan.return_value = scan_helpers.scanner_result([], "error")
     read_bytes = pathlib.Path.read_bytes
-    atomic_write = files.atomic_write
+    atomic_write = atomic_files.atomic_write
     save = repair.store.save
 
     def read(path):
@@ -516,14 +578,15 @@ def test_apply_fault_keeps_cli_with_real_file_facts(
         save(value)
 
     monkeypatch.setattr(pathlib.Path, "read_bytes", read)
-    monkeypatch.setattr(files, "atomic_write", write)
+    monkeypatch.setattr(atomic_files, "atomic_write", write)
     monkeypatch.setattr(repair.store, "save", save_state)
     cli.welcome_presenter = mock.MagicMock()
     cli.prompt_session = mock.MagicMock()
-    cli.prompt_session.prompt.side_effect = ["apply", "/help", EOFError()]
-    assert cli.run() == 0
-    assert cli.prompt_session.prompt.call_count == 3
-    assert runtime.model_runtime.closed
+    cli.prompt_session.prompt_async = mock.AsyncMock()
+    cli.prompt_session.prompt_async.side_effect = ["apply", "/help", EOFError()]
+    assert (await cli.run()) == 0
+    assert cli.prompt_session.prompt_async.call_count == 3
+    assert runtime.model_connection.closed
     saved = repair.store.load()
     assert saved.proposal.id == state.proposal.id
     assert (
@@ -551,9 +614,11 @@ def test_apply_fault_keeps_cli_with_real_file_facts(
 
 
 @pytest.mark.parametrize("terminal_type", ["xterm-256color", "dumb"])
-def test_native_completion_failure_preserves_input_and_tab_retry(
+@async_helpers.async_case
+async def test_native_completion_failure_preserves_input_and_tab_retry(
     cli, monkeypatch, terminal_type
 ):
+    await cli.start()
     monkeypatch.setenv("TERM", terminal_type)
     index = cli.runtime.symbol_index
     index.rebuild_index()
@@ -603,15 +668,16 @@ def test_native_completion_failure_preserves_input_and_tab_retry(
 
             buffer.on_text_changed += corrupt_on_typing
             terminal_input.send_text("@")
-            assert cli.run() == 0
+            assert (await cli.run()) == 0
     assert observed == [("@", 1), ("@abc", 1)]
     assert queries == ["", "abc"]
     help_handler.assert_called_once()
     cli.renderer.print_error.assert_called_once()
-    assert cli.runtime.model_runtime.closed
+    assert cli.runtime.model_connection.closed
 
 
-def test_conversation_cas_rejection_preserves_answer_and_allows_next_input(
+@async_helpers.async_case
+async def test_conversation_conflict_preserves_answer_and_next_input(
     tmp_path, sdk_scenario, monkeypatch
 ):
     scenario = sdk_scenario(
@@ -621,10 +687,13 @@ def test_conversation_cas_rejection_preserves_answer_and_allows_next_input(
         ]
     )
     monkeypatch.setattr(
-        factory, "build_model_runtime", lambda _cfg: scenario.runtime()
+        factory, "build_model_connection", lambda _cfg: (scenario.connection())
     )
-    monkeypatch.setattr(app.signal, "signal", lambda *args: None)
-    terminal = app.AutoPatchCli(tmp_path, autopatch_j_config.AppConfig())
+    monkeypatch.setattr(cli_terminal.signal, "signal", lambda *args: None)
+    terminal = cli_terminal.AutoPatchCli(
+        tmp_path, autopatch_j_config.AppConfig()
+    )
+    await terminal.start()
     runtime = terminal.runtime
     assert runtime is not None
     other = conversations.ProjectConversations(tmp_path)
@@ -648,50 +717,61 @@ def test_conversation_cas_rejection_preserves_answer_and_allows_next_input(
             assert (
                 "已生成但未保存的回答" in output and "本轮历史未保存" in output
             )
-            assert not runtime.model_runtime.closed
+            assert not runtime.model_connection.closed
 
     try:
-        output = cli_helpers.drive_terminal(
+        output = await cli_helpers.drive_terminal(
             terminal, ["首次问答", "继续"], before_input
         )
         assert "下一轮正常回答" in output and len(scenario.requests) == 2
         assert "COMPETING_CONVERSATION" in str(scenario.requests[1])
-        assert runtime.model_runtime.closed
+        assert runtime.model_connection.closed
     finally:
-        terminal.clear_runtime()
+        (await terminal.clear_runtime())
 
 
-def test_rescan_cas_rejection_keeps_applied_facts_and_allows_next_command(
+@async_helpers.async_case
+async def test_rescan_cas_rejection_keeps_applied_facts_and_allows_next_command(
     cli, tmp_path
 ):
+    await cli.start()
     source = "class A { int n = 1; }"
     scanner = mock.MagicMock()
-    scanner.scan.return_value = test_patch_verification.scanner_result(
-        [test_patch_verification.warning(source, "n = 1")]
+    scanner.scan.return_value = scan_helpers.scanner_result(
+        [scan_helpers.warning(source, "n = 1")]
     )
-    repair, state = test_patch_verification.prepared_task(
+    repair, state, unused_applier = await scan_helpers.prepared_task(
         tmp_path, scanner, source
     )
-    cli.runtime.repair.scanner = scanner
+    cli.runtime.patch_applier.scanner = scanner
     record = cli.runtime.evidence
     record.scanner = scanner
     scanned = record.scan(("A.java",))
     target, _ = record.finding(f"{scanned.id}:F1")
-    repair.commit(
-        state,
-        repair.prepare(
+    (
+        await repair.commit(
             state,
-            (test_repair.edit("A.java", ("n = 1", "n = 2")),),
-            "修复",
-            target,
-        ),
+            repair.prepare(
+                state,
+                (repair_helpers.edit("A.java", ("n = 1", "n = 2")),),
+                "修复",
+                target,
+            ),
+        )
     )
 
+    loop = asyncio.get_running_loop()
+
     def compete(*unused_args):
-        other = service.RepairService(tmp_path)
-        applied = other.store.load()
-        other.commit(applied, other.start(applied, "后续任务", ("A.java",)))
-        return test_patch_verification.scanner_result([])
+        async def next_task():
+            other = tasks.RepairTasks(tmp_path)
+            applied = other.store.load()
+            await other.commit(
+                applied, other.start(applied, "后续任务", ("A.java",))
+            )
+
+        asyncio.run_coroutine_threadsafe(next_task(), loop).result(timeout=5)
+        return scan_helpers.scanner_result([])
 
     scanner.scan.side_effect = compete
     cli.renderer = render.CliRenderer()
@@ -703,18 +783,23 @@ def test_rescan_cas_rejection_keeps_applied_facts_and_allows_next_command(
         if command == "/help":
             assert state.goal == "后续任务" and state.proposal is None
             assert "源码已应用" in output and "验证结果未写入当前任务" in output
-            assert not cli.runtime.model_runtime.closed
+            assert not cli.runtime.model_connection.closed
 
-    cli_helpers.drive_terminal(cli, ["apply", "/help"], before_input)
+    (await cli_helpers.drive_terminal(cli, ["apply", "/help"], before_input))
     assert b"n = 2" in (tmp_path / "A.java").read_bytes()
     assert repair.store.load().goal == "后续任务"
 
 
-def test_restart_without_init_keeps_initialization_guidance(cli, tmp_path):
+@async_helpers.async_case
+async def test_restart_without_init_keeps_initialization_guidance(
+    cli, tmp_path
+):
+    await cli.start()
     for terminal in (
         cli,
-        app.AutoPatchCli(tmp_path, autopatch_j_config.AppConfig()),
+        cli_terminal.AutoPatchCli(tmp_path, autopatch_j_config.AppConfig()),
     ):
+        await terminal.start()
         renderer = mock.MagicMock()
         terminal.welcome_presenter.renderer = renderer
         terminal.welcome_presenter.render(
@@ -723,33 +808,37 @@ def test_restart_without_init_keeps_initialization_guidance(cli, tmp_path):
         assert terminal.is_first_run
         assert "/init" in str(renderer.print_panel.call_args_list)
         assert "[就绪]" not in str(renderer.print_panel.call_args_list)
-        terminal.clear_runtime()
+        (await terminal.clear_runtime())
 
 
 @pytest.mark.parametrize("rescan_fails", [False, True])
-def test_corrupted_state_after_rescan_preserves_applied_facts(
+@async_helpers.async_case
+async def test_corrupted_state_after_rescan_preserves_applied_facts(
     cli, tmp_path, rescan_fails
 ):
+    await cli.start()
     source = "class A { int n = 1; }"
     scanner = mock.MagicMock()
-    scanner.scan.return_value = test_patch_verification.scanner_result(
-        [test_patch_verification.warning(source, "n = 1")]
+    scanner.scan.return_value = scan_helpers.scanner_result(
+        [scan_helpers.warning(source, "n = 1")]
     )
-    repair, state = test_patch_verification.prepared_task(
+    repair, state, unused_applier = await scan_helpers.prepared_task(
         tmp_path, scanner, source
     )
-    cli.runtime.repair.scanner = scanner
+    cli.runtime.patch_applier.scanner = scanner
     cli.runtime.evidence.scanner = scanner
     scanned = cli.runtime.evidence.scan(("A.java",))
     target, _ = cli.runtime.evidence.finding(f"{scanned.id}:F1")
-    repair.commit(
-        state,
-        repair.prepare(
+    (
+        await repair.commit(
             state,
-            (test_repair.edit("A.java", ("n = 1", "n = 2")),),
-            "修复",
-            target,
-        ),
+            repair.prepare(
+                state,
+                (repair_helpers.edit("A.java", ("n = 1", "n = 2")),),
+                "修复",
+                target,
+            ),
+        )
     )
 
     def corrupt_state(*unused_args):
@@ -758,15 +847,16 @@ def test_corrupted_state_after_rescan_preserves_applied_facts(
         repair.store.path.write_bytes(b"corrupted state")
         if rescan_fails:
             raise OSError("rescan unavailable")
-        return test_patch_verification.scanner_result([])
+        return scan_helpers.scanner_result([])
 
     scanner.scan.side_effect = corrupt_state
     help_handler = mock.Mock(wraps=cli.command_handlers.handle_help)
     cli.command_handlers.handle_help = help_handler
     cli.welcome_presenter = mock.MagicMock()
     cli.prompt_session = mock.MagicMock()
-    cli.prompt_session.prompt.side_effect = ["apply", "/help", EOFError()]
-    assert cli.run() == 0
+    cli.prompt_session.prompt_async = mock.AsyncMock()
+    cli.prompt_session.prompt_async.side_effect = ["apply", "/help", EOFError()]
+    assert (await cli.run()) == 0
     help_handler.assert_called_once()
     shown = str(cli.renderer.print_error.call_args_list)
     assert "源码已应用" in shown
@@ -782,16 +872,24 @@ def test_corrupted_state_after_rescan_preserves_applied_facts(
 @pytest.mark.parametrize(
     "status", ["idle", "investigating", "applied", "applying", "interrupted"]
 )
-def test_discard_rejection_reports_actual_task_state(cli, tmp_path, status):
+@async_helpers.async_case
+async def test_discard_rejection_reports_actual_task_state(
+    cli, tmp_path, status
+):
+    await cli.start()
     if status != "idle":
-        pending(cli, tmp_path)
+        (await pending(cli, tmp_path))
         repair = cli.runtime.repair
         if status == "investigating":
-            repair.end(repair.store.load())
+            (await repair.end(repair.store.load()))
             initial = repair.store.load()
-            repair.commit(initial, repair.start(initial, "继续调查", ()))
+            (
+                await repair.commit(
+                    initial, (repair.start(initial, "继续调查", ()))
+                )
+            )
         elif status == "applied":
-            repair.apply(repair.store.load())
+            (await cli.runtime.patch_applier.apply(repair.store.load()))
         else:
             current = repair.store.load()
             repair.store.save(
@@ -808,8 +906,13 @@ def test_discard_rejection_reports_actual_task_state(cli, tmp_path, status):
     before = cli.runtime.repair.store.load()
     cli.welcome_presenter = mock.MagicMock()
     cli.prompt_session = mock.MagicMock()
-    cli.prompt_session.prompt.side_effect = ["discard", "/help", EOFError()]
-    assert cli.run() == 0
+    cli.prompt_session.prompt_async = mock.AsyncMock()
+    cli.prompt_session.prompt_async.side_effect = [
+        "discard",
+        "/help",
+        EOFError(),
+    ]
+    assert (await cli.run()) == 0
     shown = str(cli.renderer.print_error.call_args_list)
     assert ("当前任务已中断" in shown) == (
         status in {"applying", "interrupted"}
@@ -829,29 +932,30 @@ def test_discard_rejection_reports_actual_task_state(cli, tmp_path, status):
         autopatch_j_config.AppConfig(llm_api_key="key", llm_request_limit=0),
     ],
 )
-def test_invalid_startup_keeps_help_status_and_quit(
+@async_helpers.async_case
+async def test_invalid_startup_keeps_help_status_and_quit(
     tmp_path, settings, monkeypatch
 ):
     build_client = mock.Mock(
         side_effect=AssertionError("must not create a model client")
     )
     monkeypatch.setattr(factory.openai, "AsyncOpenAI", build_client)
-    terminal = app.AutoPatchCli(tmp_path, settings)
+    terminal = cli_terminal.AutoPatchCli(tmp_path, settings)
+    await terminal.start()
     assert terminal.runtime is None
     terminal.renderer = mock.MagicMock()
     terminal.command_router.renderer = terminal.renderer
     terminal.welcome_presenter = mock.MagicMock()
     terminal.prompt_session = mock.MagicMock()
-    terminal.prompt_session.prompt.side_effect = [
+    terminal.prompt_session.prompt_async = mock.AsyncMock()
+    terminal.prompt_session.prompt_async.side_effect = [
         "请检查项目",
         "/help",
         "/status",
         "/quit",
     ]
-    with pytest.raises(SystemExit) as caught:
-        terminal.run()
-    assert caught.value.code == 0
-    assert terminal.prompt_session.prompt.call_count == 4
+    assert await terminal.run() == 0
+    assert terminal.prompt_session.prompt_async.call_count == 4
     assert terminal.renderer.print_table.called
     assert terminal.runtime is None
     assert terminal.runtime_unavailable_reason in str(
@@ -860,43 +964,50 @@ def test_invalid_startup_keeps_help_status_and_quit(
     build_client.assert_not_called()
 
 
-def test_project_directory_failure_is_not_misreported_as_missing_key(
+@async_helpers.async_case
+async def test_project_directory_failure_is_not_misreported_as_missing_key(
     tmp_path, monkeypatch
 ):
     def unavailable_root(unused_path):
         raise PermissionError("project unavailable")
 
     monkeypatch.setattr(
-        autopatch_j_config, "discover_repo_root", unavailable_root
+        cli_terminal.repository_paths, "discover_repo_root", unavailable_root
     )
-    terminal = app.AutoPatchCli(tmp_path, autopatch_j_config.AppConfig())
+    terminal = cli_terminal.AutoPatchCli(
+        tmp_path, autopatch_j_config.AppConfig()
+    )
+    await terminal.start()
     terminal.renderer = mock.MagicMock()
     terminal.command_router.renderer = terminal.renderer
     terminal.welcome_presenter = mock.MagicMock()
     terminal.prompt_session = mock.MagicMock()
-    terminal.prompt_session.prompt.side_effect = ["/help", EOFError()]
-    assert terminal.run() == 0
+    terminal.prompt_session.prompt_async = mock.AsyncMock()
+    terminal.prompt_session.prompt_async.side_effect = ["/help", EOFError()]
+    assert (await terminal.run()) == 0
     shown = str(terminal.renderer.print_error.call_args_list)
     assert "项目服务未启动" in shown and "没有访问权限" in shown
     assert "AUTOPATCH_LLM_API_KEY" not in shown
 
 
-def test_failed_preview_requires_fresh_human_decision(
+@async_helpers.async_case
+async def test_failed_preview_requires_fresh_human_decision(
     cli, tmp_path, monkeypatch
 ):
-    state = pending(cli, tmp_path)
+    await cli.start()
+    state = await pending(cli, tmp_path)
     # 故障注入针对真实预览边界，公开人工审核操作仍通过 CLI 执行。
-    preview = cli._render_repair  # pylint: disable=protected-access
+    preview = cli.renderer.print_repair
     attempts = 0
 
-    def render_preview(value):
+    def render_preview(value, **options):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             raise PermissionError("preview unavailable")
-        preview(value)
+        preview(value, **options)
 
-    monkeypatch.setattr(cli, "_render_repair", render_preview)
+    monkeypatch.setattr(cli.renderer, "print_repair", render_preview)
     commands_to_enter = iter(["apply", "apply", "/help"])
     entered = []
 
@@ -913,17 +1024,20 @@ def test_failed_preview_requires_fresh_human_decision(
 
     cli.welcome_presenter = mock.MagicMock()
     cli.prompt_session = mock.MagicMock()
-    cli.prompt_session.prompt.side_effect = prompt
-    assert cli.run() == 0
+    cli.prompt_session.prompt_async = mock.AsyncMock()
+    cli.prompt_session.prompt_async.side_effect = prompt
+    assert (await cli.run()) == 0
     assert cli.runtime.repair.store.load().status == "applied"
     assert b"n = 2" in (tmp_path / "A.java").read_bytes()
 
 
 @pytest.mark.parametrize("terminal_type", ["xterm-256color", "dumb"])
 @pytest.mark.parametrize("phase", ["read", "write"])
-def test_native_history_fault_keeps_help_input(
+@async_helpers.async_case
+async def test_native_history_fault_keeps_help_input(
     cli, monkeypatch, terminal_type, phase
 ):
+    await cli.start()
     monkeypatch.setenv("TERM", terminal_type)
 
     def fail(*unused_args):
@@ -949,13 +1063,15 @@ def test_native_history_fault_keeps_help_input(
                 )
             else:
                 terminal_input.send_text("/help\r\x04")
-            assert cli.run() == 0
+            assert (await cli.run()) == 0
     help_handler.assert_called_once()
     cli.renderer.print_error.assert_called_once()
     assert "输入历史" in str(cli.renderer.print_error.call_args)
 
 
-def test_init_failure_keeps_shell_and_explicit_retry(cli, monkeypatch):
+@async_helpers.async_case
+async def test_init_failure_keeps_shell_and_explicit_retry(cli, monkeypatch):
+    await cli.start()
     calls = 0
 
     def install(*unused_args, **unused_kwargs):
@@ -972,16 +1088,17 @@ def test_init_failure_keeps_shell_and_explicit_retry(cli, monkeypatch):
     )
     cli.welcome_presenter = mock.MagicMock()
     cli.prompt_session = mock.MagicMock()
-    cli.prompt_session.prompt.side_effect = [
+    cli.prompt_session.prompt_async = mock.AsyncMock()
+    cli.prompt_session.prompt_async.side_effect = [
         "/init",
         "/help",
         "/init",
         EOFError(),
     ]
-    assert cli.run() == 0
+    assert (await cli.run()) == 0
     assert calls == 2
     assert cli.runtime.symbol_index.get_stats()["total"] >= 0
-    assert cli.prompt_session.prompt.call_count == 4
+    assert cli.prompt_session.prompt_async.call_count == 4
 
 
 @pytest.mark.parametrize(
@@ -994,7 +1111,11 @@ def test_init_failure_keeps_shell_and_explicit_retry(cli, monkeypatch):
         (503, "模型服务异常"),
     ],
 )
-def test_model_error_uses_actual_status_and_hides_body(cli, status, expected):
+@async_helpers.async_case
+async def test_model_error_uses_actual_status_and_hides_body(
+    cli, status, expected
+):
+    await cli.start()
     error = sdk_errors.ModelHTTPError(
         status, "test-model", body="private-marker contains 401"
     )
@@ -1009,9 +1130,11 @@ def test_model_error_uses_actual_status_and_hides_body(cli, status, expected):
 
 
 @pytest.mark.parametrize("terminal_type", ["xterm-256color", "dumb"])
-def test_unhandled_native_background_error_is_friendly_and_keeps_input(
+@async_helpers.async_case
+async def test_unhandled_native_background_error_is_friendly_and_keeps_input(
     cli, monkeypatch, terminal_type
 ):
+    await cli.start()
     monkeypatch.setenv("TERM", terminal_type)
     help_handler = mock.Mock(wraps=cli.command_handlers.handle_help)
     monkeypatch.setattr(cli.command_handlers, "handle_help", help_handler)
@@ -1037,7 +1160,7 @@ def test_unhandled_native_background_error_is_friendly_and_keeps_input(
                 )
             )
             terminal_input.send_text("z")
-            assert cli.run() == 0
+            assert (await cli.run()) == 0
     help_handler.assert_called_once()
     cli.renderer.print_error.assert_called_once()
     assert "输入辅助功能" in str(cli.renderer.print_error.call_args)
@@ -1046,7 +1169,8 @@ def test_unhandled_native_background_error_is_friendly_and_keeps_input(
     )
 
 
-def test_history_save_failure_does_not_claim_a_nonexistent_proposal(
+@async_helpers.async_case
+async def test_history_save_failure_does_not_claim_a_nonexistent_proposal(
     tmp_path, monkeypatch, sdk_scenario
 ):
     scenario = sdk_scenario(
@@ -1061,10 +1185,13 @@ def test_history_save_failure_does_not_claim_a_nonexistent_proposal(
     )
     monkeypatch.setattr(
         factory,
-        "build_model_runtime",
-        lambda unused_settings: scenario.runtime(),
+        "build_model_connection",
+        lambda unused_settings: (scenario.connection()),
     )
-    terminal = app.AutoPatchCli(tmp_path, autopatch_j_config.AppConfig())
+    terminal = cli_terminal.AutoPatchCli(
+        tmp_path, autopatch_j_config.AppConfig()
+    )
+    await terminal.start()
     runtime = terminal.runtime
 
     assert runtime is not None and terminal.input_router is not None
@@ -1077,12 +1204,13 @@ def test_history_save_failure_does_not_claim_a_nonexistent_proposal(
     terminal.input_router.renderer = terminal.renderer
     terminal.welcome_presenter = mock.MagicMock()
     terminal.prompt_session = mock.MagicMock()
-    terminal.prompt_session.prompt.side_effect = [
+    terminal.prompt_session.prompt_async = mock.AsyncMock()
+    terminal.prompt_session.prompt_async.side_effect = [
         "修复但先调查",
         "/help",
         EOFError(),
     ]
-    assert terminal.run() == 0
+    assert (await terminal.run()) == 0
     saved = runtime.repair.store.load()
     assert saved.task_id is not None and saved.proposal is None
     shown = str(terminal.renderer.print_plain.call_args_list)

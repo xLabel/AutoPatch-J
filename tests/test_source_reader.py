@@ -5,10 +5,10 @@ import sys
 
 import pytest
 
-from autopatch_j.core import errors
-from autopatch_j.core.project import java_ast
-from autopatch_j.core.project import repo_path
-from autopatch_j.core.project import source_reader
+from autopatch_j import errors
+from autopatch_j.source import paths as repository_paths
+from autopatch_j.source import reader as source_reader
+from autopatch_j.source.java import ast as java_ast
 
 
 def test_physical_ranges_and_truncation_can_be_continued(tmp_path):
@@ -46,7 +46,7 @@ def test_java_block_and_lines_are_independent(tmp_path, monkeypatch):
 
     monkeypatch.setattr(java_ast, "parse", failed)
     with pytest.raises(errors.OperationError, match="parser unavailable"):
-        reader.read("A.java", 3, mode="block")
+        (reader.read("A.java", 3, mode="block"))
     lines = reader.read("A.java", 3, 3)
     assert lines.start_line == 3 and "return n * 2" in lines.code
     assert result.source_has_errors is False
@@ -56,12 +56,12 @@ def test_decode_metadata_and_errors_are_not_source_strings(tmp_path):
     (tmp_path / "bad.java").write_bytes(b"class A {}\xff\xff")
     reader = source_reader.SourceReader(tmp_path)
     with pytest.raises(UnicodeError, match="无损解码"):
-        reader.read("bad.java")
+        (reader.read("bad.java"))
     (tmp_path / "good.java").write_text("class A {}")
     with pytest.raises(FileNotFoundError):
-        reader.read("missing.java")
+        (reader.read("missing.java"))
     with pytest.raises(source_reader.SourceReadError):
-        reader.read("good.java", 20)
+        (reader.read("good.java", 20))
 
 
 def test_guidance_progressive_ancestors_and_safe_paths(tmp_path):
@@ -77,14 +77,14 @@ def test_guidance_progressive_ancestors_and_safe_paths(tmp_path):
         "src/AGENTS.md",
     ]
     for path in ("../outside.txt", ".autopatch-j/repair.json"):
-        with pytest.raises(repo_path.UnsafeRepoPathError):
-            reader.read(path)
+        with pytest.raises(repository_paths.UnsafeRepoPathError):
+            (reader.read(path))
     state = tmp_path / ".autopatch-j"
     state.mkdir()
     (state / "private.txt").write_text("private")
     (tmp_path / "alias.txt").symlink_to(state / "private.txt")
-    with pytest.raises(repo_path.UnsafeRepoPathError):
-        reader.read("alias.txt")
+    with pytest.raises(repository_paths.UnsafeRepoPathError):
+        (reader.read("alias.txt"))
 
 
 def test_missing_required_parser_fails_module_import():
@@ -96,8 +96,7 @@ def missing(name, *args, **kwargs):
         raise ImportError("native parser unavailable")
     return original(name, *args, **kwargs)
 builtins.__import__ = missing
-from autopatch_j.core import errors
-from autopatch_j.core.project import java_ast, java_ast
+from autopatch_j.source.java import ast as java_ast
 """
     completed = subprocess.run(
         [sys.executable, "-c", script],
@@ -121,13 +120,15 @@ def test_tolerant_ast_returns_healthy_block_and_missing_block_is_explicit(
     assert "void good()" in block.code and block.source_has_errors
     assert block.syntax_issues
     with pytest.raises(source_reader.SourceReadError, match="未命中"):
-        reader.read("A.java", 1, mode="block")
-    assert reader.read("A.java", 1, 1).code.rstrip("\r\n") == "// outside block"
+        (reader.read("A.java", 1, mode="block"))
+    assert (reader.read("A.java", 1, 1)).code.rstrip(
+        "\r\n"
+    ) == "// outside block"
 
 
 def test_non_java_block_request_does_not_implicitly_become_lines(tmp_path):
     (tmp_path / "notes.txt").write_text("notes")
     reader = source_reader.SourceReader(tmp_path)
     with pytest.raises(source_reader.SourceReadError, match="仅支持 Java"):
-        reader.read("notes.txt", mode="block")
-    assert reader.read("notes.txt", mode="file").code == "notes"
+        (reader.read("notes.txt", mode="block"))
+    assert (reader.read("notes.txt", mode="file")).code == "notes"

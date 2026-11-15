@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pathlib
 
-from autopatch_j.application import runtime as project_runtime
+from autopatch_j.app import session as project_session
 from autopatch_j.cli import render
-from autopatch_j.core.project import symbol_index
+from autopatch_j.source import index as symbol_index
 
 
 class WelcomePresenter:
@@ -22,7 +22,7 @@ class WelcomePresenter:
         self,
         repo_root: pathlib.Path | None,
         is_first_run: bool,
-        runtime: project_runtime.ProjectRuntime | None,
+        runtime: project_session.ProjectSession | None,
     ) -> None:
         """按项目和索引初始化状态展示启动指引，不执行初始化。"""
         if runtime is None:

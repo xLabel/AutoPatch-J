@@ -5,15 +5,16 @@ import json
 import httpx2 as httpx
 from pydantic_ai import messages
 
-
 from tests import sdk_fakes
 
 
-def authorize_task(runtime, goal="修复数值"):
+async def authorize_task(runtime, goal="修复数值"):
     repair = runtime.repair
     initial = repair.store.load()
-    active = repair.commit(initial, repair.start(initial, goal, ("A.java",)))
-    return repair.approve_scope(active)
+    active = await repair.commit(
+        initial, (repair.start(initial, goal, ("A.java",)))
+    )
+    return await repair.approve_scope(active)
 
 
 def proposed_reply(old="n = 1", new="n = 2"):
@@ -60,6 +61,21 @@ def request_binding(request):
         if marker:
             return json.JSONDecoder().raw_decode(payload)[0]
     raise AssertionError("请求没有业务事实投影")
+
+
+def tool_outputs(request, tool_name):
+    """按真实 tool_call_id 取模型请求中指定工具的返回内容。"""
+    calls = {
+        call["id"]: call["function"]["name"]
+        for message in request["messages"]
+        for call in message.get("tool_calls", [])
+    }
+    return [
+        message["content"]
+        for message in request["messages"]
+        if message["role"] == "tool"
+        and calls[message["tool_call_id"]] == tool_name
+    ]
 
 
 def record_model_requests(monkeypatch):

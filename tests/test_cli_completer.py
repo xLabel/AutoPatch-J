@@ -4,7 +4,7 @@ from prompt_toolkit import completion as prompt_toolkit_completion
 from prompt_toolkit import document
 
 from autopatch_j.cli import completer as cli_completer
-from autopatch_j.core.project import symbols
+from autopatch_j.source import symbols
 
 
 def _apply_completion(

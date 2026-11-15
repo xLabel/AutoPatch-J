@@ -8,10 +8,10 @@ from unittest import mock
 import pydantic
 import pytest
 
-from autopatch_j.core.project import source_text
-from autopatch_j.core.repair import evidence as scan_evidence
+from autopatch_j.scanners import evidence as scan_evidence
 from autopatch_j.scanners import models
 from autopatch_j.scanners.semgrep import results as semgrep_results
+from autopatch_j.source import text as source_text
 
 
 def _raw_result(
@@ -383,7 +383,7 @@ def test_evidence_scan_keeps_pre_and_post_reads_separate(tmp_path, monkeypatch):
     monkeypatch.setattr(pathlib.Path, "read_bytes", read)
     scanner = mock.Mock()
     scanner.scan.side_effect = scan
-    registry = scan_evidence.EvidenceService(tmp_path, scanner)
+    registry = scan_evidence.ScanEvidenceService(tmp_path, scanner)
     record = registry.scan(("Demo.java",))
     assert len(record.result.findings) == 1
     assert len(reads) == 3

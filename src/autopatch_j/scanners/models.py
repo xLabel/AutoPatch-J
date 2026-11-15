@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import dataclasses
 import enum
-from typing import Annotated, Literal
+from typing import Annotated
+from typing import Literal
 
 import pydantic
 from pydantic import dataclasses as pydantic_dataclasses
 
-from autopatch_j.core import finding
+from autopatch_j.scanners import findings as finding
+from autopatch_j.source import locations
 
 
 class ScannerName(str, enum.Enum):
@@ -27,7 +29,7 @@ class Finding:
     fingerprint: pydantic.StrictStr
     check_id: pydantic.StrictStr
     path: pydantic.StrictStr
-    region: finding.SourceRegion
+    region: locations.SourceRegion
     severity: pydantic.StrictStr
     message: pydantic.StrictStr
     rule: pydantic.StrictStr = ""

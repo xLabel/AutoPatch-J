@@ -23,6 +23,9 @@ def _optional(body: str) -> bytes:
         "String kept = input.orElseThrow(() -> new "
         'java.lang.IllegalArgumentException(prefix + " " + key)); '
         "return (kept);",
+        'String prefix = "CONFIG_MISSING:", message = prefix + " server.port"; '
+        "return value.orElseThrow(() -> new "
+        "IllegalArgumentException(message));",
         "return (value.orElseThrow(() -> { return new "
         'IllegalArgumentException("CONFIG_MISSING: " + '
         '"server.port"); }));',
@@ -32,6 +35,90 @@ def test_optional_predicate_accepts_unchanged_value_and_correct_supplier(body):
     java_repair_expectations.assert_optional_policy(
         _optional(body), "server.port"
     )
+
+
+def test_optional_predicate_accepts_used_string_constant():
+    candidate = (
+        'class Config { private static final String KEY = "server.port"; '
+        "String read(java.util.Optional<String> value) { "
+        "return value.orElseThrow(() -> new "
+        'IllegalArgumentException("CONFIG_MISSING: " + KEY)); } }'
+    ).encode("utf-8")
+    java_repair_expectations.assert_optional_policy(candidate, "server.port")
+
+
+@pytest.mark.parametrize("modifiers", ["static final ", "", "static "])
+def test_optional_predicate_rejects_later_local_shadowing_earlier_field_use(
+    modifiers,
+):
+    candidate = (
+        f'class Config {{ {modifiers}String KEY = "wrong.key"; '
+        "String read(java.util.Optional<String> value) { "
+        'String message = "CONFIG_MISSING: " + KEY; '
+        'String KEY = "server.port"; '
+        "return value.orElseThrow(() -> new IllegalArgumentException(message));"
+        "} }"
+    ).encode("utf-8")
+    with pytest.raises(AssertionError, match="遮蔽"):
+        java_repair_expectations.assert_optional_policy(
+            candidate, "server.port"
+        )
+
+
+def test_optional_predicate_rejects_later_local_shadowing_inherited_field():
+    candidate = (
+        'class Parent { String KEY = "wrong.key"; } '
+        "class Config extends Parent { "
+        "String read(java.util.Optional<String> value) { "
+        'String message = "CONFIG_MISSING: " + KEY; '
+        'String KEY = "server.port"; '
+        "return value.orElseThrow(() -> new IllegalArgumentException(message));"
+        "} }"
+    ).encode("utf-8")
+    with pytest.raises(AssertionError, match="遮蔽"):
+        java_repair_expectations.assert_optional_policy(
+            candidate, "server.port"
+        )
+
+
+@pytest.mark.parametrize(
+    "field,parameters,body,extra",
+    [
+        ('static final String KEY = "wrong.key";', "", "", ""),
+        ('static String KEY = "server.port";', "", "", ""),
+        (
+            'static final String KEY = "server.port";',
+            ", String KEY",
+            "",
+            "",
+        ),
+        (
+            'static final String KEY = "server.port";',
+            "",
+            'String KEY = "wrong.key";',
+            "",
+        ),
+        (
+            "",
+            "",
+            "",
+            'class Other { static final String KEY = "server.port"; }',
+        ),
+    ],
+)
+def test_optional_predicate_resolves_constant_scope_and_actual_value(
+    field, parameters, body, extra
+):
+    candidate = (
+        f"{extra} class Config {{ {field} "
+        f"String read(java.util.Optional<String> value{parameters}) {{ {body} "
+        "return value.orElseThrow(() -> new "
+        'IllegalArgumentException("CONFIG_MISSING: " + KEY)); } }'
+    ).encode("utf-8")
+    with pytest.raises(AssertionError):
+        java_repair_expectations.assert_optional_policy(
+            candidate, "server.port"
+        )
 
 
 @pytest.mark.parametrize(

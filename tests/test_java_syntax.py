@@ -2,9 +2,9 @@
 
 import pytest
 
-from autopatch_j.core import errors
-from autopatch_j.core.project import java_ast
-from autopatch_j.core.repair import checks
+from autopatch_j import errors
+from autopatch_j.repair import syntax as checks
+from autopatch_j.source.java import ast as java_ast
 
 
 def test_java_syntax_real_parser_accepts_and_rejects():

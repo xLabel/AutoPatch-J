@@ -5,17 +5,19 @@ from unittest import mock
 import pytest
 
 from autopatch_j import config as autopatch_j_config
+from autopatch_j import errors
 from autopatch_j.agent import result
-from autopatch_j.application import runtime as project_runtime
+from autopatch_j.app import bootstrap as project_bootstrap
 from autopatch_j.cli import input_router
 from autopatch_j.cli import render
-from autopatch_j.core import errors
-from autopatch_j.core import finding
 from autopatch_j.scanners import models
+from autopatch_j.source import locations
+from tests import async_helpers
 from tests import sdk_fakes
 
 
-def test_scan_evidence_proposal_review_and_apply(tmp_path, sdk_scenario):
+@async_helpers.async_case
+async def test_scan_evidence_proposal_review_and_apply(tmp_path, sdk_scenario):
     source = "class A { int n = 1; }"
     (tmp_path / "A.java").write_text(source)
     start = source.index("n = 1")
@@ -23,7 +25,7 @@ def test_scan_evidence_proposal_review_and_apply(tmp_path, sdk_scenario):
         "apj-v1:" + "a" * 64 + ":1",
         "demo.rule",
         "A.java",
-        finding.SourceRegion(1, start + 1, 1, start + 6, start, start + 5),
+        locations.SourceRegion(1, start + 1, 1, start + 6, start, start + 5),
         "WARNING",
         "用户确认默认值应为 2",
         snippet="n = 1",
@@ -56,8 +58,8 @@ def test_scan_evidence_proposal_review_and_apply(tmp_path, sdk_scenario):
             sdk_fakes.Reply(text="证据已核对，请审核。"),
         ]
     )
-    runtime = project_runtime.build_project_runtime(
-        tmp_path, autopatch_j_config.AppConfig(), scenario.runtime
+    runtime = await project_bootstrap.build_project_session(
+        tmp_path, autopatch_j_config.AppConfig(), scenario.connection
     )
     scanner = mock.MagicMock()
     scanner.scan.side_effect = [
@@ -74,7 +76,7 @@ def test_scan_evidence_proposal_review_and_apply(tmp_path, sdk_scenario):
         ),
     ]
     runtime.evidence.scanner = scanner
-    runtime.repair.scanner = scanner
+    runtime.patch_applier.scanner = scanner
 
     def bind_returned_handle():
         if len(scenario.requests) >= 2:
@@ -86,11 +88,11 @@ def test_scan_evidence_proposal_review_and_apply(tmp_path, sdk_scenario):
     scenario.before_reply = bind_returned_handle
     try:
         initial = runtime.repair.store.load()
-        started = runtime.repair.commit(
-            initial, runtime.repair.start(initial, "默认值修复", ("A.java",))
+        started = await runtime.repair.commit(
+            initial, (runtime.repair.start(initial, "默认值修复", ("A.java",)))
         )
-        runtime.repair.approve_scope(started)
-        outcome = runtime.agent.run(
+        (await runtime.repair.approve_scope(started))
+        outcome = await runtime.agent.run(
             "扫描、核查当前默认值，并准备改为 2 的完整提案。"
         )
         assert outcome.status is result.RunStatus.COMPLETED
@@ -100,7 +102,7 @@ def test_scan_evidence_proposal_review_and_apply(tmp_path, sdk_scenario):
         )
         assert pending.proposal.target.identity == candidate.identity
         assert (tmp_path / "A.java").read_text() == source
-        applied = runtime.repair.apply(pending)
+        applied = await runtime.patch_applier.apply(pending)
         assert applied.status == "applied"
         assert applied.checks[-1].status == "passed"
         assert applied.checks[0].status == "unverified"
@@ -108,10 +110,11 @@ def test_scan_evidence_proposal_review_and_apply(tmp_path, sdk_scenario):
         assert scanner.scan.call_count == 2
         assert len(scenario.requests) == 4
     finally:
-        runtime.close()
+        (await runtime.aclose())
 
 
-def test_allow_continues_preparation_without_an_extra_user_turn(
+@async_helpers.async_case
+async def test_allow_continues_preparation_without_an_extra_user_turn(
     tmp_path, sdk_scenario
 ):
     (tmp_path / "A.java").write_text("class A { int n = 1; }")
@@ -135,24 +138,25 @@ def test_allow_continues_preparation_without_an_extra_user_turn(
             sdk_fakes.Reply(text="请审核"),
         ]
     )
-    runtime = project_runtime.build_project_runtime(
-        tmp_path, autopatch_j_config.AppConfig(), scenario.runtime
+    runtime = await project_bootstrap.build_project_session(
+        tmp_path, autopatch_j_config.AppConfig(), scenario.connection
     )
     try:
         initial = runtime.repair.store.load()
-        requested = runtime.repair.commit(
-            initial, runtime.repair.start(initial, "修复数值", ("A.java",))
+        requested = await runtime.repair.commit(
+            initial, (runtime.repair.start(initial, "修复数值", ("A.java",)))
         )
         router = input_router.UserInputRouter(runtime, render.CliRenderer())
-        router.handle_input("allow", requested)
+        (await router.handle_input("allow", requested))
         assert runtime.repair.store.load().status == "pending"
         assert len(scenario.requests) == 2
         assert b"n = 1" in (tmp_path / "A.java").read_bytes()
     finally:
-        runtime.close()
+        (await runtime.aclose())
 
 
-def test_scan_failure_is_reported_even_if_model_answer_omits_it(
+@async_helpers.async_case
+async def test_scan_failure_is_reported_even_if_model_answer_omits_it(
     tmp_path, sdk_scenario
 ):
     (tmp_path / "A.java").write_text("class A {}")
@@ -166,8 +170,8 @@ def test_scan_failure_is_reported_even_if_model_answer_omits_it(
             sdk_fakes.Reply(text="模型没有提及扫描失败。"),
         ]
     )
-    runtime = project_runtime.build_project_runtime(
-        tmp_path, autopatch_j_config.AppConfig(), scenario.runtime
+    runtime = await project_bootstrap.build_project_session(
+        tmp_path, autopatch_j_config.AppConfig(), scenario.connection
     )
     scanner = mock.MagicMock()
     scanner.scan.return_value = models.ScanResult(
@@ -176,16 +180,15 @@ def test_scan_failure_is_reported_even_if_model_answer_omits_it(
     runtime.evidence.scanner = scanner
     try:
         with pytest.raises(errors.OperationError, match="runtime unavailable"):
-            runtime.agent.run("扫描 A.java")
+            (await runtime.agent.run("扫描 A.java"))
         assert len(scenario.requests) == 1
         assert not list(runtime.evidence.directory.glob("*.json"))
     finally:
-        runtime.close()
+        (await runtime.aclose())
 
 
-def test_redundant_scope_request_guides_sdk_to_proposal_without_new_approval(
-    tmp_path, sdk_scenario
-):
+@async_helpers.async_case
+async def test_approved_scope_guides_sdk_to_proposal(tmp_path, sdk_scenario):
     (tmp_path / "A.java").write_text("class A { int n = 1; }")
     scenario = sdk_scenario(
         [
@@ -212,19 +215,18 @@ def test_redundant_scope_request_guides_sdk_to_proposal_without_new_approval(
             sdk_fakes.Reply(text="请审核"),
         ]
     )
-    runtime = project_runtime.build_project_runtime(
-        tmp_path, autopatch_j_config.AppConfig(), scenario.runtime
+    runtime = await project_bootstrap.build_project_session(
+        tmp_path, autopatch_j_config.AppConfig(), scenario.connection
     )
     try:
         initial = runtime.repair.store.load()
-        requested = runtime.repair.commit(
-            initial, runtime.repair.start(initial, "修复数值", ("A.java",))
+        requested = await runtime.repair.commit(
+            initial, (runtime.repair.start(initial, "修复数值", ("A.java",)))
         )
-        runtime.repair.approve_scope(requested)
+        (await runtime.repair.approve_scope(requested))
         assert (
-            runtime.agent.run("继续准备完整提案").status
-            is result.RunStatus.COMPLETED
-        )
+            await runtime.agent.run("继续准备完整提案")
+        ).status is result.RunStatus.COMPLETED
         state = runtime.repair.store.load()
         assert not state.requested_paths
         assert state.proposal is not None
@@ -234,4 +236,4 @@ def test_redundant_scope_request_guides_sdk_to_proposal_without_new_approval(
             for item in scenario.requests[1]["messages"]
         )
     finally:
-        runtime.close()
+        (await runtime.aclose())

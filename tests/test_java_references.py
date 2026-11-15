@@ -7,11 +7,12 @@ import pytest
 
 from autopatch_j import config
 from autopatch_j.agent import result
-from autopatch_j.application import runtime as project_runtime
-from autopatch_j.core.project import java_ast
-from autopatch_j.core.project import java_paths
-from autopatch_j.core.project import java_references
-from autopatch_j.core.project import repo_path
+from autopatch_j.app import bootstrap as project_bootstrap
+from autopatch_j.source import paths as repository_paths
+from autopatch_j.source.java import ast as java_ast
+from autopatch_j.source.java import paths as java_paths
+from autopatch_j.source.java import references as java_references
+from tests import async_helpers
 from tests import sdk_fakes
 
 
@@ -195,7 +196,7 @@ def test_ignored_directories_and_project_state_are_excluded(tmp_path):
         (path / "A.java").write_text("class A { void run() { repo.load(); } }")
     page = java_references.search(tmp_path, "load", (".",))
     assert [entry.path for entry in page.entries] == ["src/A.java"]
-    with pytest.raises(repo_path.UnsafeRepoPathError):
+    with pytest.raises(repository_paths.UnsafeRepoPathError):
         java_references.search(tmp_path, "load", (".autopatch-j/A.java",))
 
 
@@ -205,7 +206,7 @@ def test_symlinks_do_not_escape_repository(tmp_path):
     outside = tmp_path / "Outside.java"
     outside.write_text("class Outside { void run() { repo.load(); } }")
     (root / "Alias.java").symlink_to(outside)
-    with pytest.raises(repo_path.UnsafeRepoPathError):
+    with pytest.raises(repository_paths.UnsafeRepoPathError):
         java_references.search(root, "load", ("Alias.java",))
 
 
@@ -279,7 +280,8 @@ def test_invalid_query_is_rejected(tmp_path, name, paths, offset):
         java_references.search(tmp_path, name, paths, offset)
 
 
-def test_reference_evidence_reaches_model_and_read_only_request_keeps_task_idle(
+@async_helpers.async_case
+async def test_reference_evidence_reaches_model_without_starting_task(
     tmp_path, sdk_scenario
 ):
     (tmp_path / "A.java").write_text(
@@ -300,15 +302,14 @@ def test_reference_evidence_reaches_model_and_read_only_request_keeps_task_idle(
             sdk_fakes.Reply(text="只解释调用约定"),
         ]
     )
-    project = project_runtime.build_project_runtime(
-        tmp_path, config.AppConfig(), scenario.runtime
+    project = await project_bootstrap.build_project_session(
+        tmp_path, config.AppConfig(), scenario.connection
     )
     try:
         baseline = project.repair.store.load()
         assert (
-            project.agent.run("只调查 load 的使用位置，不修复").status
-            is result.RunStatus.COMPLETED
-        )
+            await project.agent.run("只调查 load 的使用位置，不修复")
+        ).status is result.RunStatus.COMPLETED
         wire = scenario.requests[1]
         tool_results = [
             message["content"]
@@ -326,7 +327,7 @@ def test_reference_evidence_reaches_model_and_read_only_request_keeps_task_idle(
             in (tmp_path / "A.java").read_text()
         )
     finally:
-        project.close()
+        (await project.aclose())
 
 
 def test_tolerant_reference_inside_error_source_is_marked(tmp_path):

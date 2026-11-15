@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pathlib
 
-from autopatch_j.core.project import repo_path
+from autopatch_j.source import paths as repository_paths
 
 
 def select_semgrep_targets(
@@ -17,13 +17,13 @@ def select_semgrep_targets(
     targets: list[str] = []
     for entry in scope:
         try:
-            candidate = repo_path.resolve_repo_path(repo_root, entry)
-        except repo_path.UnsafeRepoPathError:
+            candidate = repository_paths.resolve_repo_path(repo_root, entry)
+        except repository_paths.UnsafeRepoPathError:
             continue
         if not candidate.exists():
             continue
-        rel_path = repo_path.to_repo_relative_path(repo_root, candidate)
-        if repo_path.is_project_state_path(rel_path):
+        rel_path = repository_paths.to_repo_relative_path(repo_root, candidate)
+        if repository_paths.is_project_state_path(rel_path):
             continue
         if candidate.is_dir():
             targets.append(pathlib.Path(rel_path).as_posix())

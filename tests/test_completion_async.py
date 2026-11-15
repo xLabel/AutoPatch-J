@@ -12,12 +12,14 @@ import pytest
 
 from autopatch_j.cli import completer
 from autopatch_j.cli import input_controller
-from autopatch_j.core.project import symbol_index
+from autopatch_j.source import index as symbol_index
+from tests import async_helpers
 
 
 @pytest.mark.parametrize("terminal_type", ["xterm-256color", "dumb"])
 @pytest.mark.parametrize("entry_kind", ["file", "dir"])
-def test_current_native_completion_replaces_path_and_resumes(
+@async_helpers.async_case
+async def test_current_native_completion_replaces_path_and_resumes(
     tmp_path,
     monkeypatch,
     terminal_type,
@@ -111,12 +113,13 @@ def test_current_native_completion_replaces_path_and_resumes(
         with current.create_app_session(
             input=terminal_input, output=prompt_output.DummyOutput()
         ):
-            asyncio.run(exercise(terminal_input))
+            (await exercise(terminal_input))
 
 
 @pytest.mark.parametrize("terminal_type", ["xterm-256color", "dumb"])
 @pytest.mark.parametrize("failure", [False, True])
-def test_slow_native_completion_preserves_input_and_ignores_stale_outcome(
+@async_helpers.async_case
+async def test_slow_native_completion_preserves_input_and_ignores_stale_outcome(
     tmp_path,
     monkeypatch,
     terminal_type,
@@ -228,10 +231,11 @@ def test_slow_native_completion_preserves_input_and_ignores_stale_outcome(
         with current.create_app_session(
             input=terminal_input, output=prompt_output.DummyOutput()
         ):
-            asyncio.run(exercise(terminal_input))
+            (await exercise(terminal_input))
 
 
-def test_cancelled_completion_does_not_report_or_reset_failure():
+@async_helpers.async_case
+async def test_cancelled_completion_does_not_report_or_reset_failure():
     release = threading.Event()
     errors = []
 
@@ -276,12 +280,13 @@ def test_cancelled_completion_does_not_report_or_reset_failure():
             await asyncio.wait_for(finished.wait(), 3)
         assert not errors and instance.path_completion_failed
 
-    asyncio.run(exercise())
+    (await exercise())
 
 
 @pytest.mark.parametrize("terminal_type", ["xterm-256color", "dumb"])
 @pytest.mark.parametrize("command", ["/init", "/reset", "/quit"])
-def test_leaving_native_prompt_cancels_publication_not_worker(
+@async_helpers.async_case
+async def test_leaving_native_prompt_cancels_publication_not_worker(
     tmp_path,
     monkeypatch,
     terminal_type,
@@ -334,4 +339,4 @@ def test_leaving_native_prompt_cancels_publication_not_worker(
         with current.create_app_session(
             input=terminal_input, output=prompt_output.DummyOutput()
         ):
-            asyncio.run(exercise(terminal_input))
+            (await exercise(terminal_input))

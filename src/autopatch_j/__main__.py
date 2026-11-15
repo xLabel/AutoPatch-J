@@ -15,14 +15,14 @@ def main() -> int:
     try:
         # CLI 依赖可失效，导入延迟到这里才能输出明确的启动错误。
         # pylint: disable=import-outside-toplevel
-        from autopatch_j.cli import app
+        from autopatch_j.cli import terminal
     except ImportError as exc:
         print(
             error_messages.dependency_missing(exc.name or "CLI"),
             file=sys.stderr,
         )
         return 1
-    return app.main()
+    return terminal.main()
 
 
 if __name__ == "__main__":

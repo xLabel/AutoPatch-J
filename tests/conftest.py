@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable
+from collections.abc import Callable
 from collections.abc import Iterator
 from collections.abc import Sequence
-from collections.abc import Callable
 from typing import Protocol
 from unittest import mock
 from urllib import parse
@@ -16,9 +18,9 @@ from pydantic_ai.models import test as test_model
 import pytest
 
 from autopatch_j import config as autopatch_j_config
+from autopatch_j.llm import connection as model_connection
 from autopatch_j.llm import context_window
 from autopatch_j.llm import factory
-from autopatch_j.llm import runtime
 from tests import sdk_fakes
 
 LIVE_LLM_MARKER = "live_llm"
@@ -47,7 +49,7 @@ def _partition_live_items[ItemT: MarkedItem](
 
 def _live_llm_block_reason(*, enabled: bool, tests_failed: int) -> str | None:
     if not enabled:
-        return "真实 LLM 集成测试需要明确同意并使用 --run-live-llm"
+        return "真实 LLM 集成测试未启用；使用 --run-live-llm 显式运行"
     if tests_failed:
         return "先行测试或前一个真实 LLM 集成测试未通过"
     return None
@@ -130,7 +132,7 @@ def pytest_terminal_summary(
     enabled = config.getoption("run_live_llm")
     started = getattr(config, "_autopatch_live_llm_started", False)
     if not enabled:
-        status = f"未运行（{count} 个 case；需要明确同意并使用 --run-live-llm）"
+        status = f"未运行（{count} 个 case；未启用 --run-live-llm）"
     elif not started:
         status = f"未运行（{count} 个 case；先行测试未通过）"
     elif terminalreporter.stats.get("failed") or terminalreporter.stats.get(
@@ -172,13 +174,16 @@ def make_mock_openai_sdk(
 
 
 @pytest.fixture(name="fake_llm_factory")
-def make_fake_llm_factory() -> (
-    Callable[[autopatch_j_config.AppConfig], runtime.ModelRuntime]
-):
-    def build(settings: autopatch_j_config.AppConfig) -> runtime.ModelRuntime:
+def make_fake_llm_factory() -> Callable[
+    [autopatch_j_config.AppConfig],
+    Awaitable[model_connection.ModelConnection],
+]:
+    async def build(
+        settings: autopatch_j_config.AppConfig,
+    ) -> model_connection.ModelConnection:
         # 保持正式模型工厂签名，离线资源不读取真实模型配置。
         del settings
-        return runtime.ModelRuntime(
+        return model_connection.ModelConnection(
             test_model.TestModel(),
             context_window.resolve_context_profile(model="deepseek-flash"),
         )
@@ -198,7 +203,7 @@ def make_sdk_scenario(
 @pytest.fixture(name="live_llm_client")
 def make_live_llm_client(
     request: pytest.FixtureRequest,
-) -> Iterator[runtime.ModelRuntime]:
+) -> Iterator[model_connection.ModelConnection]:
     reason = _live_llm_block_reason(
         enabled=request.config.getoption("run_live_llm"),
         tests_failed=request.session.testsfailed,
@@ -221,7 +226,7 @@ def make_live_llm_client(
             f"endpoint={endpoint}"
         )
 
-    llm = factory.build_model_runtime(settings)
+    llm = asyncio.run(factory.build_model_connection(settings))
     if llm is None:
         pytest.fail(
             "真实 LLM 集成测试配置检查失败：LLM client 未创建", pytrace=False
@@ -230,4 +235,4 @@ def make_live_llm_client(
     try:
         yield llm
     finally:
-        llm.close()
+        asyncio.run(llm.aclose())
